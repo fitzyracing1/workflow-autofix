@@ -1,0 +1,18 @@
+name: workflow_run that never checks out the PR
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+permissions:
+  actions: read
+  pull-requests: write
+jobs:
+  comment:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v4
+        with:
+          persist-credentials: false
+      - run: ./scripts/comment.sh
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}

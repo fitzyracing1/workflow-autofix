@@ -44,6 +44,8 @@ class RoundTrip(unittest.TestCase):
 
     def test_round_trips(self):
         for check in wa.ALL_CHECKS:
+            if check in wa.REPORT_ONLY_CHECKS:
+                continue
             bdir, adir = os.path.join(FX, check, "before"), os.path.join(FX, check, "after")
             for name in os.listdir(bdir):
                 with self.subTest(check=check, name=name):
@@ -153,11 +155,64 @@ class Injection(unittest.TestCase):
         _, new = fix(self.wf("echo ${{ github.event.issue.title }}"), ("injection",))
         self.assertIn('run: echo "${ISSUE_TITLE}"', new)
 
-    def test_single_quotes_reported_only(self):
-        text = self.wf("echo '${{ github.event.issue.title }}'")
+    def test_single_quotes_are_closed_and_reopened(self):
+        _, new = fix(self.wf("echo '${{ github.event.issue.title }}'"), ("injection",))
+        self.assertIn('run: echo "${ISSUE_TITLE}"\n', new)
+        _, new = fix(self.wf("echo 'T: ${{ github.event.issue.title }} (x)'"), ("injection",))
+        self.assertIn("""run: echo 'T: '"${ISSUE_TITLE}"' (x)'""", new)
+        _, new = fix(self.wf("echo 'a${{ github.event.issue.title }}'"), ("injection",))
+        self.assertIn('run: echo \'a\'"${ISSUE_TITLE}"\n', new)
+
+    def test_unquoted_heredoc_uses_plain_reference(self):
+        text = self.wf("|\n          cat <<EOF\n          t: ${{ github.event.issue.title }}\n          EOF\n")
+        _, new = fix(text, ("injection",))
+        self.assertIn("          t: ${ISSUE_TITLE}\n          EOF\n", new)
+        self.assertIn("ISSUE_TITLE: ${{ github.event.issue.title }}", new)
+
+    def test_quoted_heredoc_is_reported_not_rewritten(self):
+        for delim in ("'EOF'", '"EOF"', "\\EOF"):
+            text = self.wf("|\n          cat <<%s\n          ${{ github.event.issue.title }}\n          EOF\n" % delim)
+            fs, new = fix(text, ("injection",))
+            self.assertEqual(new, text, delim)
+            self.assertFalse(fs[0].fixable)
+            self.assertIn("quoted heredoc", fs[0].message)
+
+    def test_unsure_constructs_are_reported_not_rewritten(self):
+        for script in ("echo `echo ${{ github.event.issue.title }}`",
+                       "echo $(( ${{ github.event.issue.title }} + 1 ))",
+                       "echo $'x\\n${{ github.event.issue.title }}'",
+                       "echo \\${{ github.event.issue.title }}",
+                       "${{ github.event.issue.title }}",
+                       "echo \"${{ github.event.issue.title || 'none' }}\""):
+            with self.subTest(script=script):
+                text = self.wf(script)
+                fs, new = fix(text, ("injection",))
+                self.assertEqual(new, text)
+                self.assertTrue(fs and not any(f.fixable for f in fs))
+        # a heredoc with no terminator can't be lexed: everything after it is left alone
+        text = self.wf("|\n          cat <<EOF\n          ${{ github.event.issue.title }}\n")
         fs, new = fix(text, ("injection",))
         self.assertEqual(new, text)
-        self.assertFalse(fs[0].fixable)
+        # expression inside a command substitution inside a heredoc
+        text = self.wf("|\n          cat <<EOF\n          $(echo ${{ github.event.issue.title }})\n          EOF\n")
+        fs, new = fix(text, ("injection",))
+        self.assertEqual(new, text)
+
+    def test_fallback_chain_moves_whole_expression(self):
+        _, new = fix(self.wf('echo "${{ github.head_ref || github.ref_name }}"'), ("injection",))
+        self.assertIn('run: echo "${HEAD_REF}"', new)
+        self.assertIn("HEAD_REF: ${{ github.head_ref || github.ref_name }}", new)
+        self.assertNotIn("GITHUB_", new.split("jobs:")[1].replace("github.", ""))
+
+    def test_text_outside_the_expression_is_untouched(self):
+        text = self.wf("|\n          echo 'a' 'b'   # keep\n          echo \"${{ github.sha }}\" '${HOME}'\n")
+        self.assertEqual(fix(text, ("injection",))[1], text)
+
+    def test_second_pass_is_a_no_op(self):
+        text = read(os.path.join(FX, "injection", "before", "quoted.yml"))
+        once = fix(text, ("injection",))[1]
+        self.assertEqual(fix(once, ("injection",))[1], once)
+        self.assertEqual(wa.findings_for(once, "x", ("injection",), None), [])
 
     def test_trusted_expressions_ignored(self):
         text = self.wf('echo "${{ github.event.issue.number }} ${{ github.sha }} ${{ github.event.pull_request.base.sha }}"')
@@ -205,6 +260,228 @@ class Credentials(unittest.TestCase):
     def test_comment_kept_and_key_added(self):
         new = read(os.path.join(FX, "credentials", "after", "build.yml"))
         self.assertIn("          path: tools   # keep this comment\n          persist-credentials: false\n", new)
+
+
+class Equivalence(unittest.TestCase):
+    """The rewritten script must behave exactly like the original for benign values."""
+
+    EXPRS = {"github.event.issue.title": "TITLE", "github.head_ref": "REF"}
+    # (script, values to try). Quoted contexts keep spaces and globs literal, so they get a nasty-but-benign value.
+    CASES = [
+        ("echo '${{ github.event.issue.title }}'", ["hello", "a  b *"]),
+        ("echo 'a ${{ github.event.issue.title }} b'", ["hello", "a  b *"]),
+        ("echo '${{ github.event.issue.title }}${{ github.head_ref }}'", ["x  y", "[a-z]*"]),
+        ("echo '${{ github.event.issue.title }}'\\''tail'", ["hello", "a  b *"]),
+        ("printf '[%s]\\\\n' 'x' '${{ github.event.issue.title }}' \"q\"", ["a  b *"]),
+        ('echo "pre ${{ github.event.issue.title }} post"', ["hello", "a  b *"]),
+        ('x=$(echo "${{ github.event.issue.title }}" | tr a-z A-Z); echo "$x"', ["a  b *"]),
+        ("echo pre-${{ github.event.issue.title }}-post", ["hello"]),
+        ("cat <<EOF\\nhead ${{ github.event.issue.title }} tail\\nEOF\\necho after", ["hello", "a  b *"]),
+        ("cat <<EOF | tr a-z A-Z\\n${{ github.event.issue.title }}\\n${{ github.head_ref }}\\nEOF", ["a  b *"]),
+        ("cat <<'EOF'\\nliteral $HOME\\nEOF\\necho '${{ github.event.issue.title }}'", ["a  b *"]),
+    ]
+
+    def run_bash(self, script, env=None):
+        p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=dict(env or {}, PATH=os.environ["PATH"]))
+        return p.returncode, p.stdout, p.stderr
+
+    @unittest.skipIf(yaml is None or shutil.which("bash") is None, "needs PyYAML and bash")
+    def test_rewrites_behave_the_same(self):
+        for script, values in self.CASES:
+            script = script.replace("\\n", "\n")
+            body = "".join("          " + ln + "\n" for ln in script.split("\n"))
+            text = f"on: issues\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n{body}"
+            fs, new = fix(text, ("injection",))
+            self.assertTrue(fs and all(f.fixable for f in fs), (script, [f.message for f in fs]))
+            step = yaml.safe_load(new)["jobs"]["a"]["steps"][0]
+            self.assertNotIn("${{", step["run"], script)
+            for value in values:
+                with self.subTest(script=script, value=value):
+                    env = {name: value for name, e in step["env"].items()
+                           for expr in self.EXPRS if e == "${{ " + expr + " }}"}
+                    original = yaml.safe_load(text)["jobs"]["a"]["steps"][0]["run"]
+                    for expr in self.EXPRS:
+                        original = original.replace("${{ " + expr + " }}", value)
+                    self.assertEqual(self.run_bash(step["run"], env), self.run_bash(original))
+
+    @unittest.skipIf(yaml is None or shutil.which("bash") is None, "needs PyYAML and bash")
+    def test_hostile_values_are_inert_after_the_fix(self):
+        text = "on: issues\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo '${{ github.event.issue.title }}'\n"
+        step = yaml.safe_load(fix(text, ("injection",))[1])["jobs"]["a"]["steps"][0]
+        evil = "'; echo PWNED; echo '"
+        rc, out, _ = self.run_bash(step["run"], {"ISSUE_TITLE": evil})
+        self.assertEqual((rc, out), (0, evil + "\n"))
+
+    def test_fixture_after_files_are_valid_bash(self):
+        if shutil.which("bash") is None or yaml is None:
+            self.skipTest("needs PyYAML and bash")
+        wfs = yaml.safe_load(read(os.path.join(FX, "injection", "after", "quoted.yml")))
+        for step in wfs["jobs"]["quoted"]["steps"]:
+            with self.subTest(step=step["name"]):
+                p = subprocess.run(["bash", "-n", "-c", step["run"]], capture_output=True, text=True)
+                self.assertEqual(p.returncode, 0, p.stderr)
+
+
+class PwnRequest(unittest.TestCase):
+    def wf(self, on, steps, perms="", extra_job=""):
+        return f"name: t\non: {on}\n{perms}jobs:\n  a:\n    runs-on: ubuntu-latest\n{extra_job}    steps:\n{steps}"
+
+    def pwn(self, text):
+        return wa.findings_for(text, "w.yml", ("pwn-request",), None)
+
+    def test_real_world_fixtures_are_flagged(self):
+        d = os.path.join(FX, "report-only")
+        expect = {"pwn-request-chitu.yml": [("sync", 15)], "pwn-request-syknapse.yml": [("format", 22)],
+                  "pwn-request-babalae.yml": [("validate-json", 24), ("validate-js", 38)]}
+        for name, want in expect.items():
+            with self.subTest(name=name):
+                fs = self.pwn(read(os.path.join(d, name)))
+                self.assertEqual([(f.job, f.line) for f in fs], want)
+                self.assertTrue(all(f.check == "pwn-request" and f.fixable is False for f in fs))
+
+    def test_messages_say_why(self):
+        fs = self.pwn(read(os.path.join(FX, "report-only", "pwn-request-syknapse.yml")))
+        m = fs[0].message
+        for part in ("pull_request_target", "github.event.pull_request.head.sha", "FORMAT_BOT_PAT",
+                     "write permissions (contents, pull-requests)", "then runs it"):
+            self.assertIn(part, m)
+
+    def test_benign_fixtures_are_clean(self):
+        d = os.path.join(FX, "pwn-request-ok")
+        for name in sorted(os.listdir(d)):
+            with self.subTest(name=name):
+                self.assertEqual(self.pwn(read(os.path.join(d, name))), [])
+                self.assertEqual(wa.findings_for(read(os.path.join(d, name)), name, wa.ALL_CHECKS, None), [])
+
+    def test_never_rewritten(self):
+        for name in os.listdir(os.path.join(FX, "report-only")):
+            if name.startswith("pwn-request"):
+                text = read(os.path.join(FX, "report-only", name))
+                self.assertEqual(wa.analyze(text, name, ("pwn-request",), resolver())[1], text)
+
+    CHECKOUT = ("      - uses: actions/checkout@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v4\n"
+                "        with:\n          ref: %s\n          persist-credentials: false\n")
+    RUN = "      - run: make test\n"
+
+    def test_ref_spellings(self):
+        for ref in ("${{ github.event.pull_request.head.sha }}", "${{ github.event.pull_request.head.ref }}",
+                    "${{ github.head_ref }}", "refs/pull/${{ github.event.pull_request.number }}/merge",
+                    "${{ github.event.pull_request.merge_commit_sha }}", "refs/pull/1/head"):
+            with self.subTest(ref=ref):
+                fs = self.pwn(self.wf("pull_request_target", self.CHECKOUT % ref + self.RUN))
+                self.assertEqual(len(fs), 1, ref)
+        for ref in ("${{ github.event.pull_request.base.sha }}", "${{ github.sha }}", "main", "${{ github.base_ref }}"):
+            with self.subTest(ref=ref):
+                self.assertEqual(self.pwn(self.wf("pull_request_target", self.CHECKOUT % ref + self.RUN)), [])
+
+    def test_trigger_spellings(self):
+        steps = self.CHECKOUT % "${{ github.event.pull_request.head.sha }}" + self.RUN
+        for on in ("pull_request_target", "[push, pull_request_target]", "\n  pull_request_target:\n    types: [opened]",
+                   "\n  - pull_request_target", "\n  push:\n  pull_request_target:", "'pull_request_target'"):
+            with self.subTest(on=on):
+                self.assertEqual(len(self.pwn(self.wf(on, steps))), 1)
+        for on in ("pull_request", "push", "[push, pull_request]", "\n  workflow_dispatch:\n  schedule:\n    - cron: '0 0 * * *'"):
+            with self.subTest(on=on):
+                self.assertEqual(self.pwn(self.wf(on, steps)), [])
+
+    def test_workflow_run_and_comment_triggers(self):
+        wr = self.CHECKOUT % "${{ github.event.workflow_run.head_sha }}" + self.RUN
+        self.assertEqual(len(self.pwn(self.wf("\n  workflow_run:\n    workflows: [CI]\n    types: [completed]", wr))), 1)
+        merge = self.CHECKOUT % "refs/pull/${{ github.event.issue.number }}/merge" + self.RUN
+        self.assertEqual(len(self.pwn(self.wf("issue_comment", merge))), 1)
+        # a same-repo or push-only filter on the job means no fork code gets here
+        gated = self.wf("\n  workflow_run:\n    workflows: [CI]", wr, extra_job="    if: github.event.workflow_run.event == 'push'\n")
+        self.assertEqual(self.pwn(gated), [])
+        # ... but a filter that can be bypassed with || is not trusted
+        weak = self.wf("\n  workflow_run:\n    workflows: [CI]", wr,
+                       extra_job="    if: github.event.workflow_run.event == 'push' || always()\n")
+        self.assertEqual(len(self.pwn(weak)), 1)
+
+    def test_checkout_inside_run_script(self):
+        steps = "      - run: |\n          gh pr checkout ${{ github.event.pull_request.number }}\n          npm test\n"
+        fs = self.pwn(self.wf("pull_request_target", steps, perms="permissions:\n  contents: write\n"))
+        self.assertEqual(len(fs), 1)
+        steps = "      - run: |\n          git fetch origin pull/${{ github.event.number }}/head\n"
+        self.assertEqual(self.pwn(self.wf("pull_request_target", steps)), [])  # fetched, nothing runs, nothing privileged
+
+    def test_requires_something_to_lose(self):
+        co = self.CHECKOUT % "${{ github.event.pull_request.head.sha }}"
+        # untrusted checkout, nothing runs, read-only token, no secrets: only reading files
+        self.assertEqual(self.pwn(self.wf("pull_request_target", co, perms="permissions:\n  contents: read\n")), [])
+        # secrets alone are enough
+        fs = self.pwn(self.wf("pull_request_target", co + "      - uses: some/action@v1\n        with:\n          t: ${{ secrets.TOKEN }}\n"))
+        self.assertEqual(len(fs), 1)
+        self.assertIn("TOKEN", fs[0].message)
+        # a write token alone is enough
+        fs = self.pwn(self.wf("pull_request_target", co, perms="permissions: write-all\n"))
+        self.assertEqual(len(fs), 1)
+        # code running before the checkout doesn't see fork code
+        before = self.RUN + co
+        self.assertEqual(self.pwn(self.wf("pull_request_target", before, perms="permissions:\n  contents: read\n")), [])
+
+    def test_notes_for_gates(self):
+        steps = self.CHECKOUT % "${{ github.event.pull_request.head.sha }}" + self.RUN
+        fs = self.pwn(self.wf("pull_request_target", steps, extra_job="    environment: pr-review\n"))
+        self.assertIn("environment", fs[0].message)
+
+    def test_workflow_run_only_follows_pr_workflows_when_siblings_say_so(self):
+        steps = self.CHECKOUT % "${{ github.event.workflow_run.head_sha }}" + self.RUN
+        text = self.wf("\n  workflow_run:\n    workflows: [Release]\n    types: [completed]", steps)
+        # no sibling info (single file): stay conservative and report
+        self.assertEqual(len(wa.findings_for(text, "w.yml", ("pwn-request",), None)), 1)
+        push_only = {"Release": ["push"]}
+        self.assertEqual(wa.findings_for(text, "w.yml", ("pwn-request",), None, push_only), [])
+        from_prs = {"Release": ["push", "pull_request"]}
+        self.assertEqual(len(wa.findings_for(text, "w.yml", ("pwn-request",), None, from_prs)), 1)
+        unknown = {"Other": ["push"]}
+        self.assertEqual(len(wa.findings_for(text, "w.yml", ("pwn-request",), None, unknown)), 1)
+        block = self.wf("\n  workflow_run:\n    workflows:\n      - Release\n      - 'Build'\n", steps)
+        self.assertEqual(wa.findings_for(block, "w.yml", ("pwn-request",), None, {"Release": ["push"], "Build": ["schedule"]}), [])
+        self.assertEqual(len(wa.findings_for(block, "w.yml", ("pwn-request",), None, {"Release": ["push"], "Build": ["pull_request"]})), 1)
+
+    def test_cli_reads_sibling_workflows_for_workflow_run(self):
+        steps = self.CHECKOUT % "${{ github.event.workflow_run.head_sha }}" + self.RUN
+        with tempfile.TemporaryDirectory() as t:
+            d = os.path.join(t, ".github", "workflows")
+            os.makedirs(d)
+            with open(os.path.join(d, "release.yml"), "w") as fh:
+                fh.write("name: Release\non:\n  push:\n    tags: ['v*']\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n")
+            with open(os.path.join(d, "after.yml"), "w") as fh:
+                fh.write(self.wf("\n  workflow_run:\n    workflows: [Release]", steps))
+            cli = [sys.executable, os.path.join(ROOT, "src", "workflow_autofix", "__init__.py"), "check", "--checks", "pwn-request"]
+            self.assertEqual(subprocess.run(cli + [t], capture_output=True, text=True).returncode, 0)
+            self.assertEqual(subprocess.run(cli + [os.path.join(d, "after.yml")], capture_output=True, text=True).returncode, 0)
+            with open(os.path.join(d, "release.yml"), "w") as fh:
+                fh.write("name: Release\non: [push, pull_request]\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n")
+            self.assertEqual(subprocess.run(cli + [t], capture_output=True, text=True).returncode, 1)
+
+    def test_mitigations_are_noted_but_still_reported(self):
+        co = self.CHECKOUT % "${{ github.event.pull_request.head.sha }}" + self.RUN
+        gated = self.wf("pull_request_target", co, extra_job="    if: contains(fromJSON('[\"OWNER\", \"MEMBER\"]'), github.event.pull_request.author_association)\n")
+        fs = self.pwn(gated)
+        self.assertEqual(len(fs), 1)
+        self.assertIn("gated on who triggered it", fs[0].message)
+        label = self.wf("pull_request_target", co, extra_job="    if: contains(github.event.pull_request.labels.*.name, 'safe to test')\n")
+        self.assertIn("gated on a label", self.pwn(label)[0].message)
+        ack = self.wf("pull_request_target", (self.CHECKOUT % "${{ github.event.pull_request.head.sha }}").replace(
+            "persist-credentials: false", "persist-credentials: false\n          allow-unsafe-pr-checkout: true") + self.RUN)
+        self.assertIn("allow-unsafe-pr-checkout", self.pwn(ack)[0].message)
+        only_labeled = self.wf("\n  pull_request_target:\n    types: [labeled]", co)
+        self.assertIn("gated on a label", self.pwn(only_labeled)[0].message)
+
+    def test_opt_out_and_default(self):
+        d = os.path.join(FX, "report-only")
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "src", "workflow_autofix", "__init__.py"),
+                            "check", os.path.join(d, "pwn-request-chitu.yml"), "--checks", "pin,injection,credentials"],
+                           capture_output=True, text=True)
+        self.assertNotIn("pwn-request", r.stdout)
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "src", "workflow_autofix", "__init__.py"),
+                            "check", os.path.join(d, "pwn-request-chitu.yml")], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("[pwn-request/untrusted-checkout]", r.stdout)
+        self.assertEqual(wa.parse_checks(""), wa.ALL_CHECKS)
+        self.assertEqual(wa.parse_checks("pin, pwn-request"), ("pin", "pwn-request"))
+        self.assertIn("pwn-request", wa.ALL_CHECKS)
 
 
 class Cli(unittest.TestCase):
@@ -275,6 +552,22 @@ class Action(unittest.TestCase):
                                  {"GITHUB_STEP_SUMMARY": summary + "2", "WA_SPONSOR_NOTE": "false"})
             self.assertEqual(r2.returncode, 1)  # sponsor note never changes the result
             self.assertNotIn("Sponsor", read(summary + "2"))
+
+    def test_pwn_request_default_on_report_only_and_nothing_written(self):
+        with tempfile.TemporaryDirectory() as t:
+            shutil.copytree(os.path.join(FX, "report-only"), os.path.join(t, "w"))
+            snapshot = {n: read(os.path.join(t, "w", n)) for n in os.listdir(os.path.join(t, "w"))}
+            summary = os.path.join(t, "summary.md")
+            for mode in ("check", "diff"):
+                r = self.run_action(mode, os.path.join(t, "w", "pwn-request-chitu.yml"), {"GITHUB_STEP_SUMMARY": summary})
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("pwn-request", r.stdout)
+            self.assertIn("| pwn-request |", read(summary))
+            # an explicit checks list without it keeps the old behaviour
+            r = self.run_action("check", os.path.join(t, "w", "pwn-request-chitu.yml"), {"WA_CHECKS": "pin,injection,credentials"})
+            self.assertEqual(r.returncode, 0)
+            r = self.run_action("diff", os.path.join(t, "w"))
+            self.assertEqual({n: read(os.path.join(t, "w", n)) for n in os.listdir(os.path.join(t, "w"))}, snapshot)
 
 
 if __name__ == "__main__":

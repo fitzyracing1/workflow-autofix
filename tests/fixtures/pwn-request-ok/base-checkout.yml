@@ -1,0 +1,15 @@
+name: pull_request_target that only checks out the base
+on: pull_request_target
+permissions:
+  contents: write
+jobs:
+  label:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - run: ./scripts/label.sh
+        env:
+          TOKEN: ${{ secrets.LABEL_TOKEN }}

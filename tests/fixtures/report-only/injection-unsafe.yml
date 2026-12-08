@@ -8,9 +8,8 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     steps:
-      - run: echo '${{ github.event.comment.body }}'
       - run: |
-          cat <<EOF
+          cat <<'EOF'
           ${{ github.event.comment.body }}
           EOF
       - run: echo "${{ github.event.comment.body || 'none' }}"
@@ -18,6 +17,20 @@ jobs:
       - run: "echo ${{ github.event.issue.title }}"
       - shell: python
         run: print("${{ github.event.issue.title }}")
+      - run: echo `echo ${{ github.event.issue.title }}`
+      - run: echo $(( ${{ github.event.issue.title }} + 1 ))
+      - run: echo $'line\n${{ github.event.issue.title }}'
+      - run: echo \${{ github.event.issue.title }}
+      - run: ${{ github.event.issue.title }}
+      - run: |
+          cat <<EOF
+          $(echo ${{ github.event.issue.title }})
+          EOF
+      - run: |
+          cat <<EOF
+          never closed ${{ github.event.issue.title }}
+      - run: >
+          echo '${{ github.event.issue.title }}'
   windows:
     runs-on: windows-latest
     steps:

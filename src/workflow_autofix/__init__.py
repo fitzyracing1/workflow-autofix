@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""workflow-autofix: find and fix three common GitHub Actions workflow problems.
+"""workflow-autofix: find and fix common GitHub Actions workflow problems.
 
 Checks (select with --checks, default all):
   pin          actions referenced by a tag or branch instead of a full commit SHA.
@@ -7,9 +7,15 @@ Checks (select with --checks, default all):
                tag resolves through the GitHub API (gh, then unauthenticated HTTPS).
   injection    untrusted `${{ github.event.* }}` / `github.head_ref` expressions pasted
                into a `run:` script. Fix: move each into a step-level `env:` variable and
-               reference it as "${VAR}" in the script.
+               reference it as a correctly quoted "${VAR}": unquoted -> "${VAR}", inside
+               "..." -> ${VAR}, inside '...' -> '..'"${VAR}"'..', inside an unquoted heredoc
+               -> ${VAR}. Backticks, $(( )), $'..' and quoted heredocs (<<'EOF') are reported only.
   credentials  `actions/checkout` without `persist-credentials: false`.
                Fix: add it, unless a later step in the job pushes or commits (reported only).
+  pwn-request  `pull_request_target` / `workflow_run` / comment-triggered workflows that check
+               out the PR author's code (`ref: ${{ github.event.pull_request.head.sha }}`,
+               `refs/pull/N/merge`, `workflow_run.head_sha`, ...) and then run it or hold
+               secrets / a write token. Report only: there is no safe automatic fix.
 
 Modes
   check  report findings (exit 1 if any). Never touches the network or files.
@@ -36,7 +42,8 @@ from dataclasses import dataclass, field
 
 __version__ = "0.1.0"
 
-ALL_CHECKS = ("pin", "injection", "credentials")
+ALL_CHECKS = ("pin", "injection", "credentials", "pwn-request")
+REPORT_ONLY_CHECKS = ("pwn-request",)  # never rewritten
 
 # --------------------------------------------------------------------------- findings
 
@@ -424,77 +431,278 @@ UNTRUSTED = [
 UNTRUSTED_RE = re.compile(r"(?<![\w.])(" + "|".join(UNTRUSTED) + r")(?![\w])")
 EXPR_RE = re.compile(r"\$\{\{(.*?)\}\}", re.S)
 SIMPLE_PATH_RE = re.compile(r"^[A-Za-z_][\w-]*(\.[A-Za-z_][\w-]*)+$")
+# a context path, or a fallback chain of them (`github.head_ref || github.ref_name`): moving the
+# whole expression into env: yields the same string as pasting it into the script did.
+SIMPLE_EXPR_RE = re.compile(r"^[A-Za-z_][\w-]*(\.[A-Za-z_][\w-]*)+(?: \|\| [A-Za-z_][\w-]*(\.[A-Za-z_][\w-]*)+)*$")
 
 
 def env_name_for(expr: str) -> str:
-    e = expr.strip()
+    e = expr.strip().split("||")[0].strip()  # fallback chain: name the variable after the first operand
     if e == "github.head_ref":
-        return "HEAD_REF"
+        return "HEAD_REF"  # not GITHUB_HEAD_REF: GITHUB_* names are reserved
     e = re.sub(r"^github\.event\.", "", e)
     e = e.replace("pull_request", "pr")
     return re.sub(r"[^A-Za-z0-9]+", "_", e).strip("_").upper()
 
 
-def shell_contexts(script: str):
-    """Yield (start, end, expr, context) for each ${{ }} in a bash/sh script.
+@dataclass
+class Hit:
+    """One `${{ }}` expression found in a shell script, with the quoting it sits in."""
+    start: int | None
+    end: int | None
+    expr: str
+    kind: str          # plain | dq | sq | heredoc | heredoc-q | unsafe
+    why: str = ""      # for unsafe / heredoc-q: why it is not rewritten
+    sq_open: int = -1  # kind == "sq": offset of the quote that opened the string
 
-    context: 'plain', 'dq' (inside "..."), or 'unsafe' (single quotes, heredocs,
-    backticks, arithmetic, or anything this small lexer can't be sure about).
+
+_HEREDOC_STOP = set(" \t\n;&|()<>")
+_EXPR_IN_BODY_RE = re.compile(r"\$\{\{(.*?)\}\}", re.S)
+
+
+def _heredoc_nested_offsets(body: str) -> set[int]:
+    """Offsets of `${{` in an unquoted heredoc body that sit inside $( ), $(( )) or backticks
+    (where quoting rules differ). Once a quote shows up inside a substitution everything after
+    it is treated as nested: the scan is deliberately pessimistic."""
+    out: set[int] = set()
+    depth, in_bt, pessimistic = 0, False, False
+    i, n = 0, len(body)
+    while i < n:
+        if body.startswith("${{", i):
+            if depth > 0 or in_bt or pessimistic:
+                out.add(i)
+            j = body.find("}}", i + 3)
+            i = n if j < 0 else j + 2
+            continue
+        ch = body[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if body.startswith("$(", i):
+            depth += 1
+            i += 2
+            continue
+        if ch == "`":
+            in_bt = not in_bt
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        elif ch in "'\"" and (depth > 0 or in_bt):
+            pessimistic = True
+        i += 1
+    return out
+
+
+def shell_contexts(script: str) -> list[Hit]:
+    """Find each ${{ }} in a bash/sh script and say what quoting it sits in.
+
+    kind: 'plain' (unquoted), 'dq' (inside "..."), 'sq' (inside '...'), 'heredoc' (body of an
+    unquoted-delimiter heredoc), 'heredoc-q' (body of <<'EOF'), or 'unsafe' (backticks,
+    $(( )), $'...', backslash-escaped, or anything this small lexer can't be sure about).
+    The lexer errs on the side of 'unsafe': an unsafe hit is reported, never rewritten.
     """
-    out = []
-    unsafe_all = "<<" in script or "`" in script or "$((" in script
-    stack = ["plain"]  # quoting state stack; "$(" pushes a fresh plain state
-    i, n = 0, len(script)
+    out: list[Hit] = []
+    n = len(script)
+    stack = ["plain"]   # quoting stack: plain | dq | sq | bt | arith | ansic ("$(" and "(" push plain)
+    arith: list[int] = []  # open-paren depth of each $(( ))
+    pending: list[tuple[str, bool, bool]] = []  # heredocs waiting for their body: (delim, strip_tabs, quoted)
+    bail = ""
+    sq_open = -1
     at_word_start = True
+    i = 0
+
+    def add(s: int, e: int, kind: str, why: str = "") -> None:
+        if bail:
+            kind, why = "unsafe", bail
+        if s > 0 and script[s - 1] == "\\":
+            kind, why = "unsafe", "preceded by a backslash"
+        out.append(Hit(s, e, script[s + 3:e - 2], kind, why, sq_open if kind == "sq" else -1))
+
     while i < n:
         if script.startswith("${{", i):
             j = script.find("}}", i + 3)
             if j < 0:
                 break
-            ctx = "unsafe" if unsafe_all else stack[-1]
-            if ctx == "sq":
-                ctx = "unsafe"
-            out.append((i, j + 2, script[i + 3:j], ctx))
+            st = stack[-1]
+            if st == "bt":
+                add(i, j + 2, "unsafe", "inside backticks")
+            elif st == "arith":
+                add(i, j + 2, "unsafe", "inside an arithmetic expression $(( ))")
+            elif st == "ansic":
+                add(i, j + 2, "unsafe", "inside a $'...' string")
+            else:
+                add(i, j + 2, st)
             i = j + 2
             at_word_start = False
             continue
         ch = script[i]
         st = stack[-1]
+        if ch == "\n" and pending and st != "plain":
+            bail = "a heredoc starts on a line with an open quote or nested command"
+            pending.clear()
         if st == "sq":
             if ch == "'":
                 stack[-1] = "plain"
             i += 1
             continue
+        if st == "ansic":
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == "'":
+                stack[-1] = "plain"
+            i += 1
+            continue
+        if st == "bt":
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == "`":
+                stack.pop()
+            i += 1
+            continue
+        if st == "arith":
+            if ch == "(":
+                arith[-1] += 1
+            elif ch == ")":
+                if arith[-1] > 0:
+                    arith[-1] -= 1
+                else:
+                    stack.pop()
+                    arith.pop()
+                    if script.startswith("))", i):
+                        i += 1
+            i += 1
+            continue
+        # plain or dq from here on
         if ch == "\\":
-            i += 2
+            i += 1 if script.startswith("${{", i + 1) else 2
             at_word_start = False
+            continue
+        if ch == "`":
+            stack.append("bt")
+            i += 1
+            continue
+        if script.startswith("$((", i):
+            stack.append("arith")
+            arith.append(0)
+            i += 3
+            continue
+        if script.startswith("$(", i):
+            stack.append("plain")
+            i += 2
+            at_word_start = True
             continue
         if st == "dq":
             if ch == '"':
                 stack[-1] = "plain"
-            elif script.startswith("$(", i):
-                stack.append("plain")
-                i += 2
-                continue
             i += 1
             continue
         # plain
         if ch == "#" and at_word_start:
             j = script.find("\n", i)
-            # expressions in comments are still expanded by Actions; treat as plain
             seg_end = n if j < 0 else j
-            for m in re.finditer(r"\$\{\{(.*?)\}\}", script[i:seg_end]):
-                out.append((i + m.start(), i + m.end(), m.group(1), "unsafe" if unsafe_all else "plain"))
+            # Actions expands ${{ }} in comments too (a newline in the value ends the comment)
+            for m in _EXPR_IN_BODY_RE.finditer(script[i:seg_end]):
+                add(i + m.start(), i + m.end(), "plain")
             i = seg_end
+            continue
+        if ch == "\n" and pending:
+            if len(stack) != 1:
+                bail = "a heredoc starts inside a nested command"
+                pending.clear()
+            else:
+                pos = i + 1
+                for delim, strip, quoted in pending:
+                    start, found = pos, False
+                    while pos < n:
+                        eol = script.find("\n", pos)
+                        line_end = n if eol < 0 else eol
+                        line = script[pos:line_end]
+                        if (line.lstrip("\t") if strip else line) == delim:
+                            found = True
+                            break
+                        pos = n if eol < 0 else eol + 1
+                    body = script[start:pos]
+                    if not found:
+                        bail = "heredoc terminator not found"
+                    nested = _heredoc_nested_offsets(body) if not quoted else set()
+                    for m in _EXPR_IN_BODY_RE.finditer(body):
+                        s, e = start + m.start(), start + m.end()
+                        if quoted:
+                            add(s, e, "heredoc-q", "inside a quoted heredoc (<<'EOF'), where $VAR would not expand")
+                        elif m.start() in nested:
+                            add(s, e, "unsafe", "inside a command substitution in a heredoc")
+                        else:
+                            add(s, e, "heredoc")
+                    if not found:
+                        pos = n
+                        break
+                    eol = script.find("\n", pos)
+                    pos = n if eol < 0 else eol + 1
+                pending.clear()
+                i = pos
+                at_word_start = True
+                continue
+        if script.startswith("<<<", i):
+            i += 3
+            at_word_start = False
+            continue
+        if script.startswith("<<", i) and not (i > 0 and script[i - 1] == "<"):
+            if len(stack) != 1:
+                bail = "a heredoc starts inside a nested command"
+                i += 2
+                continue
+            j = i + 2
+            strip = j < n and script[j] == "-"
+            if strip:
+                j += 1
+            while j < n and script[j] in " \t":
+                j += 1
+            delim, quoted, ok = "", False, True
+            while j < n and script[j] not in _HEREDOC_STOP:
+                c = script[j]
+                if script.startswith("${{", j) or c in "$`":
+                    ok = False
+                    break
+                if c in "'\"":
+                    k = script.find(c, j + 1)
+                    if k < 0:
+                        ok = False
+                        break
+                    delim += script[j + 1:k]
+                    quoted = True
+                    j = k + 1
+                elif c == "\\":
+                    quoted = True
+                    delim += script[j + 1:j + 2]
+                    j += 2
+                else:
+                    delim += c
+                    j += 1
+            if not ok or not delim:
+                bail = "unparseable heredoc"
+            else:
+                pending.append((delim, strip, quoted))
+            i = j
+            at_word_start = False
             continue
         if ch == "'":
             stack[-1] = "sq"
+            sq_open = i
         elif ch == '"':
             stack[-1] = "dq"
-        elif script.startswith("$(", i):
-            stack.append("plain")
+        elif ch == "$" and script.startswith("$'", i):
+            stack[-1] = "ansic"
             i += 2
+            continue
+        elif ch == "$" and script.startswith('$"', i):
+            stack[-1] = "dq"
+            i += 2
+            continue
+        elif ch == "(":
+            stack.append("plain")
             at_word_start = True
+            i += 1
             continue
         elif ch == ")" and len(stack) > 1:
             stack.pop()
@@ -584,8 +792,12 @@ def check_injection(wf: Workflow, path: str):
                     offsets.append((len(script), li, col))
                     script += ln[col:]
                 else:
-                    offsets.append((len(script), li, 0))
-                    script += ln
+                    # a block scalar's content is dedented by its first line's indent
+                    first = next((wf.lines[x] for x in body_lines if wf.lines[x].strip()), "")
+                    bi = indent_of(first)
+                    cut = bi if indent_of(ln) >= bi else indent_of(ln)
+                    offsets.append((len(script), li, cut))
+                    script += ln[cut:]
             ctxs = shell_contexts(script) if not reason else []
 
             def locate(pos):
@@ -597,28 +809,34 @@ def check_injection(wf: Workflow, path: str):
             new_env: dict[str, str] = {}  # name -> expr
             step_edits: list[tuple[int, int, int, str]] = []
             step_findings = []
-            for (s, e, expr, ctx) in (ctxs if ctxs else [(None, None, m.group(1), "unsafe") for _, m in hits]):
-                if not UNTRUSTED_RE.search(expr):
+            for h in (ctxs if ctxs else [Hit(None, None, m.group(1), "unsafe") for _, m in hits]):
+                if not UNTRUSTED_RE.search(h.expr):
                     continue
-                e_clean = expr.strip()
-                if s is not None:
-                    li, col = locate(s)
+                e_clean = re.sub(r"\s+", " ", h.expr.strip())
+                if h.start is not None:
+                    li, col = locate(h.start)
                 else:
-                    li = next(li for li, m in hits if m.group(1) == expr)
+                    li = next(li for li, m in hits if m.group(1) == h.expr)
                 f = Finding(path, li + 1, "injection", "untrusted-expression",
                             f"`${{{{ {e_clean} }}}}` is untrusted input pasted into a run: script (script injection)",
                             job.name)
                 why2 = reason
-                if not why2 and ctx == "unsafe":
-                    why2 = "inside single quotes, a heredoc, backticks or a nested command the tool can't rewrite safely"
-                if not why2 and not SIMPLE_PATH_RE.match(e_clean):
+                if not why2 and h.kind == "unsafe":
+                    why2 = h.why or "in a shell construct the tool can't rewrite safely"
+                if not why2 and h.kind == "heredoc-q":
+                    why2 = h.why + "; rewrite it by hand"
+                if not why2 and h.kind in ("sq", "heredoc") and rk.scalar_style.startswith(">"):
+                    why2 = "run: is a folded (`>`) block scalar, which rewrites line breaks"
+                if not why2 and inline and not script[:h.start].strip():
+                    why2 = "the expression is the whole run: value"
+                if not why2 and not SIMPLE_EXPR_RE.match(e_clean):
                     why2 = "expression is not a plain context value (uses functions, operators or wildcards)"
                 if why2:
                     f.fixable = False
                     f.message += f" (not fixed: {why2})"
                     step_findings.append(f)
                     continue
-                name = next((n for n, v in env_map.items() if v.replace(" ", "") == "${{" + e_clean + "}}"), None)
+                name = next((n for n, v in env_map.items() if v.replace(" ", "") == "${{" + e_clean.replace(" ", "") + "}}"), None)
                 if not name:
                     name = next((n for n, x in new_env.items() if x == e_clean), None)
                 if not name:
@@ -629,8 +847,20 @@ def check_injection(wf: Workflow, path: str):
                         name = f"{base}_{k}"
                     new_env[name] = e_clean
                 f.fixable = True
-                rep = "${" + name + "}" if ctx == "dq" else '"${' + name + '}"'
-                step_edits.append((li, col, col + (e - s), rep))
+                var = "${" + name + "}"
+                a_off, b_off = 0, 0  # how far the replaced span grows to the left / right of the expression
+                if h.kind in ("dq", "heredoc"):
+                    rep = var                       # already inside "..." or an unquoted heredoc
+                elif h.kind == "sq":
+                    # '...${{ x }}...' -> '...'"${X}"'...': close the single quotes, insert a
+                    # double-quoted reference, reopen. A quote that would end up empty is dropped.
+                    opens = h.sq_open == h.start - 1
+                    closes = h.end < len(script) and script[h.end] == "'"
+                    a_off, b_off = (1 if opens else 0), (1 if closes else 0)
+                    rep = ("" if opens else "'") + '"' + var + '"' + ("" if closes else "'")
+                else:
+                    rep = '"' + var + '"'
+                step_edits.append((li, col - a_off, col + (h.end - h.start) + b_off, rep))
                 step_findings.append(f)
             findings.extend(step_findings)
             if not step_edits:
@@ -708,6 +938,221 @@ def check_credentials(wf: Workflow, path: str):
     return findings, inserts
 
 
+# --------------------------------------------------------------------------- pwn-request
+
+# Triggers that run with the base repository's secrets / a write token even when the event comes
+# from a fork (or from a comment on a fork's PR).
+PWN_TRIGGERS = ("pull_request_target", "workflow_run", "issue_comment", "pull_request_review",
+                "pull_request_review_comment")
+# `ref:` / `repository:` values that select code the PR author controls.
+UNTRUSTED_REF_RE = re.compile(
+    r"github\.event\.pull_request\.(head\.(sha|ref|label|repo\b[\w.]*)|merge_commit_sha)"
+    r"|github\.head_ref"
+    r"|github\.event\.workflow_run\.(head_sha|head_branch|head_repository\b[\w.]*|head_commit\.id|pull_requests\b[^}]*)"
+    r"|refs/(?:remotes/)?pull/|github\.event\.pull_request\.number\s*\}\}/(?:merge|head)")
+CHECKOUT_INPUT_RE = re.compile(r"(?:^|[\s{,])(ref|repository)\s*:\s*(.*)$")
+# a run: script that fetches or checks out the PR's code itself
+RUN_CHECKOUT_RE = re.compile(
+    r"\bgh\s+pr\s+checkout\b"
+    r"|\bgit\s+(?:fetch|checkout|switch|merge|pull|cherry-pick)\b[^\n]*"
+    r"(?:refs/pull/|\bpull/[^\s/]*/(?:head|merge)|github\.event\.pull_request\.head\.(?:sha|ref)|github\.head_ref"
+    r"|github\.event\.workflow_run\.head_)")
+BUILD_RE = re.compile(r"\b(npm|npx|yarn|pnpm|pip3?|python3?|make|cmake|cargo|go|mvn|gradle|\./gradlew|bundle|rake|"
+                      r"bash|sh|dotnet|pytest|tox|poetry|uv|bun|deno|node)\b|\./\S+")
+# a job restricted to same-repo PRs (or push-triggered workflow_run) is not exposed to fork code
+SAME_REPO_RE = re.compile(
+    r"head\.repo\.full_name\s*==\s*github\.repository|github\.repository\s*==\s*github\.event\.pull_request\.head\.repo\.full_name"
+    r"|head\.repo\.fork\s*==\s*false|head\.repo\.fork\s*!=\s*true"
+    r"|head_repository\.full_name\s*==\s*github\.repository|head_repository\.fork\s*==\s*false"
+    r"|workflow_run\.event\s*==\s*'(?:push|schedule|workflow_dispatch)'")
+EXEC_ACTIONS_RE = re.compile(r"^(\./|docker://|gradle/|pre-commit/action|golangci/golangci-lint-action|"
+                             r"github/super-linter|super-linter/|docker/build-push-action)", re.I)
+
+
+def workflow_triggers(wf: Workflow) -> list[str]:
+    k = wf.top.get("on")
+    if not k:
+        return []
+    if k.value:
+        v = k.value.strip()
+        if v.startswith("[") and v.endswith("]"):
+            v = v[1:-1]
+        return [unquote(x).lower() for x in (c.strip() for c in v.split(",")) if x]
+    out = []
+    ci = child_indent(wf.lines, wf.mask, k.line + 1, k.end)
+    for i in range(k.line + 1, k.end):
+        ln = wf.lines[i]
+        if wf.mask[i] or is_blank_or_comment(ln) or indent_of(ln) != ci:
+            continue
+        body = ln.strip()
+        if body.startswith("- "):
+            out.append(unquote(strip_comment(body[2:])).lower())
+        else:
+            m = re.match(r"([A-Za-z_][\w-]*|'[^']*'|\"[^\"]*\")\s*:", body)
+            if m:
+                out.append(unquote(m.group(1)).lower())
+    return out
+
+
+def _perms(wf: Workflow, job: Job) -> tuple[str, list[str]]:
+    """('declared'|'default', [scopes with write access])."""
+    k = job.keys.get("permissions") or wf.top.get("permissions")
+    if not k:
+        return "default", []
+    text = key_block_text(wf, k)
+    if re.search(r"\bwrite-all\b", text):
+        return "declared", ["write-all"]
+    return "declared", sorted(set(re.findall(r"([\w-]+)\s*:\s*write\b", text)))
+
+
+PR_TRIGGERS = ("pull_request", "pull_request_target", "issue_comment", "pull_request_review",
+               "pull_request_review_comment")
+
+
+def workflow_name(wf: Workflow, path: str) -> list[str]:
+    """Names a workflow_run `workflows:` entry can use to refer to this file."""
+    names = [path.replace("\\", "/").lstrip("./")]
+    k = wf.top.get("name")
+    if k and k.value:
+        names.insert(0, unquote(k.value))
+    return names
+
+
+def sibling_triggers(files: dict[str, str]) -> dict[str, list[str]]:
+    """{workflow name or path: its triggers} for a set of {path: text} workflow files."""
+    out: dict[str, list[str]] = {}
+    for path, text in files.items():
+        wf = parse(text)
+        trig = workflow_triggers(wf)
+        for n in workflow_name(wf, path):
+            out[n] = trig
+        out[os.path.basename(path)] = trig
+    return out
+
+
+def upstream_workflows(wf: Workflow) -> list[str]:
+    """Names listed under `on: workflow_run: workflows:`."""
+    k = wf.top.get("on")
+    if not k or k.value:
+        return []
+    wr = sub_keys(wf, k).get("workflow_run")
+    if not wr:
+        return []
+    w = sub_keys(wf, wr).get("workflows")
+    if not w:
+        return []
+    if w.value:
+        v = w.value.strip()
+        v = v[1:-1] if v.startswith("[") and v.endswith("]") else v
+        return [unquote(x.strip()) for x in v.split(",") if x.strip()]
+    out = []
+    for i in range(w.line + 1, w.end):
+        ln = wf.lines[i].strip()
+        if ln.startswith("- "):
+            out.append(unquote(strip_comment(ln[2:])))
+    return out
+
+
+def _only_labeled(wf: Workflow) -> bool:
+    """`pull_request_target` is declared with `types: [labeled]` only."""
+    k = wf.top.get("on")
+    if not k or k.value:
+        return False
+    prt = sub_keys(wf, k).get("pull_request_target")
+    if not prt:
+        return False
+    t = sub_keys(wf, prt).get("types")
+    return bool(t and re.sub(r"[\s\[\]'\"-]", "", t.value or "".join(wf.lines[t.line + 1:t.end])) == "labeled")
+
+
+def check_pwn_request(wf: Workflow, path: str, siblings: dict[str, list[str]] | None = None) -> list[Finding]:
+    """pull_request_target / workflow_run (and comment-driven) workflows that check out the PR's code.
+
+    Running fork-controlled code in a job that has secrets or a write token lets any outside
+    contributor take them ("pwn request"). Report only: the right fix is a design change.
+    """
+    triggers = [t for t in workflow_triggers(wf) if t in PWN_TRIGGERS]
+    if "workflow_run" in triggers and siblings:
+        # a workflow_run only sees fork code if the workflow it follows can be started by a PR
+        up = upstream_workflows(wf)
+        known = [siblings.get(u) for u in up]
+        if up and all(k is not None for k in known) and not any(
+                set(k) & set(PR_TRIGGERS + ("workflow_run",)) for k in known):
+            triggers.remove("workflow_run")
+    if not triggers:
+        return []
+    findings: list[Finding] = []
+    top_env = wf.top.get("env")
+    top_env_text = key_block_text(wf, top_env) if top_env else ""
+    for job in wf.jobs:
+        jif = job.keys.get("if")
+        job_if = key_block_text(wf, jif) if jif else ""
+        if SAME_REPO_RE.search(job_if) and "||" not in job_if:
+            continue
+        job_text = "".join(wf.lines[job.start:job.end]) + top_env_text
+        for step in job.steps:
+            sif = step.keys.get("if")
+            step_if = key_block_text(wf, sif) if sif else ""
+            if SAME_REPO_RE.search(step_if) and "||" not in step_if:
+                continue
+            hit_line, what = None, ""
+            if re.match(r"^actions/checkout(@|$)", step.uses, re.I):
+                for i in range(step.start, step.end):
+                    if wf.mask[i] or is_blank_or_comment(wf.lines[i]):
+                        continue
+                    m = CHECKOUT_INPUT_RE.search(wf.lines[i].rstrip("\n"))
+                    if m and UNTRUSTED_REF_RE.search(strip_comment(m.group(2))):
+                        hit_line, what = i, f"`{m.group(1)}: {strip_comment(m.group(2))}`"
+                        break
+            else:
+                rk = step.keys.get("run")
+                if rk:
+                    rm = RUN_CHECKOUT_RE.search("".join(wf.lines[rk.line:rk.end]))
+                    if rm:
+                        hit_line, what = rk.line, "`" + " ".join(rm.group(0).replace("`", "").replace('"', "").split())[:60] + "`"
+            if hit_line is None:
+                continue
+            later = job.steps[step.index + 1:]
+            runs = [s for s in later if "run" in s.keys or EXEC_ACTIONS_RE.match(s.uses)]
+            if not runs and "run" in step.keys and BUILD_RE.search("".join(wf.lines[step.keys["run"].line:step.keys["run"].end])):
+                runs = [step]
+            secrets = sorted(set(re.findall(r"secrets\.(?!GITHUB_TOKEN\b)(\w+)", job_text)))
+            inherit = bool(re.search(r"secrets:\s*inherit", job_text))
+            pstate, writes = _perms(wf, job)
+            if not (runs or secrets or inherit or writes):
+                continue  # fork files are only read: nothing executes and nothing privileged is exposed
+            why = []
+            if runs:
+                r0 = runs[0]
+                why.append(f"then runs it (step at line {r0.start + 1})")
+            if secrets or inherit:
+                why.append("the job has secrets (" + (", ".join(secrets[:3]) + (", ..." if len(secrets) > 3 else "") if secrets else "secrets: inherit") + ")")
+            if writes:
+                why.append("write permissions (" + ", ".join(writes[:4]) + ")")
+            elif pstate == "default":
+                why.append("the job's token permissions are not restricted")
+            notes = []
+            gate_text = job_if + step_if
+            if job.keys.get("environment"):
+                notes.append("job uses an environment (check it requires approval)")
+            if re.search(r"author_association|\bgithub\.actor\b|\bgithub\.triggering_actor\b|event\.sender|permission", gate_text, re.I):
+                notes.append("gated on who triggered it (check the allowlist can't be bypassed)")
+            if re.search(r"labels|label\.name|\blabeled\b", gate_text) or (
+                    "pull_request_target" in triggers and _only_labeled(wf)):
+                notes.append("gated on a label (check only trusted users can add it)")
+            if re.search(r"allow-unsafe-pr-checkout\s*:\s*(true|\$\{\{)", "".join(wf.lines[step.start:step.end])):
+                notes.append("allow-unsafe-pr-checkout is set: the risk was acknowledged")
+            msg = (f"`{'`/`'.join(triggers)}` workflow checks out untrusted PR code ({what}) and " + "; ".join(why) +
+                   ". Anything in that code can read the secrets/token (pwn request). "
+                   "Check out only the base, or split into an unprivileged `pull_request` workflow plus a "
+                   "`workflow_run` workflow that uses artifacts as data only" +
+                   (" [notes: " + "; ".join(notes) + "]" if notes else ""))
+            f = Finding(path, hit_line + 1, "pwn-request", "untrusted-checkout", msg, job.name)
+            f.fixable = False  # report only
+            findings.append(f)
+    return findings
+
+
 # --------------------------------------------------------------------------- driver
 
 
@@ -720,7 +1165,7 @@ def _job_lookup(wf: Workflow):
     return f
 
 
-def analyze(text: str, path: str, checks=ALL_CHECKS, resolver: Resolver | None = None):
+def analyze(text: str, path: str, checks=ALL_CHECKS, resolver: Resolver | None = None, siblings=None):
     """Return (findings, fixed_text). `resolver=None` means: don't resolve pins (check mode)."""
     findings: list[Finding] = []
     new = text
@@ -739,6 +1184,8 @@ def analyze(text: str, path: str, checks=ALL_CHECKS, resolver: Resolver | None =
         fs, line_edits = check_pin(wf, path, resolver)
         findings += fs
         new = _apply(wf.lines, line_edits, {}, [])
+    if "pwn-request" in checks:
+        findings += check_pwn_request(parse(text), path, siblings)  # report only: lines refer to the original text
     if text and not text.endswith("\n") and new.endswith("\n"):
         new = new[:-1]  # parse() adds a final newline; keep the file's original ending
     return findings, new
@@ -758,12 +1205,12 @@ def _apply(lines, line_repl: dict, span_edits: dict, inserts: list) -> str:
     return "".join(out)
 
 
-def findings_for(text: str, path: str, checks, resolver):
+def findings_for(text: str, path: str, checks, resolver, siblings=None):
     """Findings with line numbers from the original text (each check run on the original)."""
     out = []
     for c in ALL_CHECKS:
         if c in checks:
-            fs, _ = analyze(text, path, (c,), resolver)
+            fs, _ = analyze(text, path, (c,), resolver, siblings)
             out += fs
     return out
 
@@ -808,7 +1255,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="check: report (exit 1 on findings, offline); diff: print the safe fixes; fix: write them locally")
     ap.add_argument("paths", nargs="*", default=["."], help="repo root(s), workflows dir(s) or workflow file(s)")
     ap.add_argument("--checks", type=parse_checks, default=ALL_CHECKS,
-                    help="comma list of: pin, injection, credentials (default: all)")
+                    help="comma list of: pin, injection, credentials, pwn-request (default: all)")
     ap.add_argument("--json", action="store_true", help="machine-readable findings")
     ap.add_argument("--github", action="store_true", help="emit GitHub annotations (automatic when GITHUB_ACTIONS=true)")
     ap.add_argument("--warn-only", action="store_true", help="check mode: annotate as warnings and exit 0")
@@ -838,12 +1285,25 @@ def main(argv: list[str] | None = None) -> int:
                 sha_map = json.load(fh)
         resolver = Resolver(sha_map, offline=args.offline)
 
+    siblings = None
+    if "pwn-request" in args.checks:
+        # let a workflow_run check see which triggers the workflow it follows has
+        texts: dict[str, str] = {}
+        for d in {os.path.dirname(f) or "." for f in files}:
+            for n in sorted(os.listdir(d)):
+                if n.endswith((".yml", ".yaml")):
+                    try:
+                        with open(os.path.join(d, n), encoding="utf-8") as fh:
+                            texts[rel(os.path.join(d, n))] = fh.read()
+                    except (OSError, UnicodeDecodeError):
+                        pass
+        siblings = sibling_triggers(texts)
     all_findings: list[Finding] = []
     changed: list[str] = []
     for f in files:
         with open(f, encoding="utf-8") as fh:
             text = fh.read()
-        all_findings += findings_for(text, rel(f), args.checks, resolver)
+        all_findings += findings_for(text, rel(f), args.checks, resolver, siblings)
         if args.mode in ("diff", "fix"):
             _, new = analyze(text, rel(f), args.checks, resolver)
             if new != text:

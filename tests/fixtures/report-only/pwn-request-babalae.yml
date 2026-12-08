@@ -1,0 +1,42 @@
+# minimal version of babalae/bettergi-scripts-list jsonDataValidation.yml
+name: JSON Data Validation
+
+on:
+  push:
+    branches: [build]
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited]
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  validate-json:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: pip install packaging semver chardet
+  validate-js:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Fetch the PR
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          git init .
+          git fetch --no-tags origin "refs/pull/$PR_NUMBER/head"
+          git checkout FETCH_HEAD
+          node build/validate.js

@@ -1,0 +1,27 @@
+# minimal version of Syknapse/Contribute-To-This-Project auto-format.yml
+name: Auto Format
+
+on:
+  pull_request_target:
+    branches: [master]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  format:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR branch
+        uses: actions/checkout@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v6
+        with:
+          token: ${{ secrets.FORMAT_BOT_PAT }}
+          # Use head SHA (not ref) to avoid TOCTOU races
+          ref: ${{ github.event.pull_request.head.sha }}
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+          persist-credentials: false
+
+      - name: Format
+        run: npx --yes prettier@3 --write .
