@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "workflow-autofix"
+version = "0.1.0"
+description = "Find and fix unpinned actions, script injection and persisted checkout credentials in GitHub Actions workflows. Standard library only."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Joshua Almeida" }]
+requires-python = ">=3.8"
+dependencies = []
+keywords = ["github-actions", "security", "pinning", "script-injection", "ci", "autofix"]
+
+[project.urls]
+Homepage = "https://github.com/fitzyracing1/workflow-autofix"
+Sponsor = "https://github.com/sponsors/fitzyracing1"
+
+[project.scripts]
+workflow-autofix = "workflow_autofix:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,25 @@
+name: CI
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      # checkout first
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: "actions/setup-node@v4"  # node
+        with:
+          node-version: 20
+      - name: Init CodeQL
+        uses: github/codeql-action/init@v3
+      - uses: ./.github/actions/local
+      - uses: docker://alpine:3.20
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - run: echo done
+  reuse:
+    uses: octo-org/shared/.github/workflows/build.yml@v1

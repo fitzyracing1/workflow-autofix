@@ -1,0 +1,55 @@
+name: workflow-autofix
+description: "Find unpinned actions, script injection and persisted checkout credentials in workflows, with the exact fix. Reports only; never changes your CI."
+author: Joshua Almeida
+branding:
+  icon: tool
+  color: green
+
+inputs:
+  mode:
+    description: "check: report findings as annotations. diff: also show the suggested patch in the job summary. The action never writes files; fix is only available in the local CLI and the opt-in pre-commit hook."
+    required: false
+    default: check
+  path:
+    description: "Repo root, a workflows directory, or a single workflow file to scan."
+    required: false
+    default: .github/workflows
+  checks:
+    description: "Comma list of checks to run: pin, injection, credentials (default: all three)."
+    required: false
+    default: pin,injection,credentials
+  fail-on:
+    description: "findings: fail the step when there are findings. never: report only (annotations become warnings)."
+    required: false
+    default: findings
+  sponsor-note:
+    description: "Add one quiet sponsor line at the end of the job summary (true/false). Never affects annotations, CLI output, or the result."
+    required: false
+    default: 'true'
+
+outputs:
+  findings:
+    description: Number of findings.
+    value: ${{ steps.autofix.outputs.findings }}
+  fixable:
+    description: "Number of findings with an automatic fix (diff mode only; 0 in check mode, which never resolves SHAs)."
+    value: ${{ steps.autofix.outputs.fixable }}
+  result:
+    description: pass (no findings) or findings.
+    value: ${{ steps.autofix.outputs.result }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check workflows (report only)
+      id: autofix
+      shell: bash
+      env:
+        WA_SPONSOR_NOTE: ${{ inputs.sponsor-note }}
+        WA_MODE: ${{ inputs.mode }}
+        WA_PATH: ${{ inputs.path }}
+        WA_CHECKS: ${{ inputs.checks }}
+        WA_FAIL_ON: ${{ inputs.fail-on }}
+        # Read-only use: diff mode resolves tags to commit SHAs through the GitHub API.
+        GH_TOKEN: ${{ github.token }}
+      run: bash "${{ github.action_path }}/action-run.sh"

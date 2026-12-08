@@ -1,0 +1,178 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: actionlint + shellcheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: actionlint
+        run: |
+          bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash) 1.7.12
+          ./actionlint -color
+      - name: shellcheck
+        run: shellcheck action-run.sh
+
+  unit:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Unit tests (PyYAML only for the structure double-check; the tool itself is stdlib only)
+        run: |
+          python3 -m venv /tmp/t
+          /tmp/t/bin/pip install --quiet pyyaml
+          /tmp/t/bin/python -m unittest discover -s tests -p 'test_*.py' -v
+
+  package:
+    name: Console script (pip install from source)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Install this repo into an isolated venv
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet .
+          .venv/bin/workflow-autofix --version
+      - name: check exits 1 on the "before" fixtures
+        run: |
+          for c in pin injection credentials; do
+            if .venv/bin/workflow-autofix check "tests/fixtures/$c/before"; then
+              echo "::error::expected findings in $c/before"; exit 1
+            fi
+          done
+      - name: check exits 0 on the "after" fixtures and this repo
+        run: |
+          for c in pin injection credentials; do .venv/bin/workflow-autofix check "tests/fixtures/$c/after"; done
+          .venv/bin/workflow-autofix check .
+      - name: fix reproduces the "after" fixtures and never touches report-only cases
+        run: |
+          rm -rf /tmp/rt && cp -r tests/fixtures /tmp/rt
+          for c in pin injection credentials; do
+            .venv/bin/workflow-autofix fix "/tmp/rt/$c/before" --offline --sha-map tests/fixtures/sha-map.json
+            diff -ru "tests/fixtures/$c/after" "/tmp/rt/$c/before"
+          done
+          .venv/bin/workflow-autofix fix /tmp/rt/report-only --offline --sha-map tests/fixtures/sha-map.json
+          diff -ru tests/fixtures/report-only /tmp/rt/report-only
+
+  action-bad:
+    name: Action on a "before" fixture (expect failure)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - id: wa
+        continue-on-error: true
+        uses: ./
+        with:
+          path: tests/fixtures/injection/before
+      - name: Assert it failed and counted findings
+        env:
+          OUTCOME: ${{ steps.wa.outcome }}
+          FINDINGS: ${{ steps.wa.outputs.findings }}
+        run: |
+          echo "outcome=$OUTCOME findings=$FINDINGS"
+          test "$OUTCOME" = failure
+          test "$FINDINGS" -ge 1
+
+  action-fix-rejected:
+    name: Action with mode fix (expect failure, files unchanged)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - id: wa
+        continue-on-error: true
+        uses: ./
+        with:
+          mode: fix
+          path: tests/fixtures/credentials/before
+      - name: Assert it failed and changed nothing
+        env:
+          OUTCOME: ${{ steps.wa.outcome }}
+        run: |
+          echo "outcome=$OUTCOME"
+          test "$OUTCOME" = failure
+          git diff --exit-code
+          test -z "$(git status --porcelain)"
+
+  action-good:
+    name: Action on "after" fixtures and this repo (expect pass)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./
+      - uses: ./
+        with:
+          path: tests/fixtures/injection/after
+          mode: diff
+      - uses: ./
+        with:
+          path: tests/fixtures/pin/before
+          checks: injection,credentials
+      - id: warn
+        uses: ./
+        with:
+          path: tests/fixtures/credentials/before
+          mode: diff
+          fail-on: never
+      - name: Assert fail-on never reports, passes, and diff mode wrote nothing
+        env:
+          FINDINGS: ${{ steps.warn.outputs.findings }}
+          FIXABLE: ${{ steps.warn.outputs.fixable }}
+          RESULT: ${{ steps.warn.outputs.result }}
+        run: |
+          echo "findings=$FINDINGS fixable=$FIXABLE result=$RESULT"
+          test "$RESULT" = findings
+          test "$FINDINGS" -ge 1
+          test "$FIXABLE" -ge 1
+          git diff --exit-code
+
+  pre-commit:
+    name: pre-commit try-repo
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - run: pip install --quiet pre-commit
+      - name: Hook fails on a repo with findings
+        run: |
+          rm -rf /tmp/bad && mkdir -p /tmp/bad/.github/workflows && cd /tmp/bad && git init -q
+          cp "$GITHUB_WORKSPACE/tests/fixtures/credentials/before/build.yml" .github/workflows/
+          git add -A
+          if pre-commit try-repo "$GITHUB_WORKSPACE" workflow-autofix --all-files; then
+            echo "::error::expected the hook to fail"; exit 1
+          fi
+      - name: Hook passes on a clean repo
+        run: |
+          rm -rf /tmp/good && mkdir -p /tmp/good/.github/workflows && cd /tmp/good && git init -q
+          cp "$GITHUB_WORKSPACE/tests/fixtures/credentials/after/build.yml" .github/workflows/
+          git add -A
+          pre-commit try-repo "$GITHUB_WORKSPACE" workflow-autofix --all-files
+      - name: Fix hook rewrites locally and fails so the change is reviewed
+        run: |
+          rm -rf /tmp/fix && mkdir -p /tmp/fix/.github/workflows && cd /tmp/fix && git init -q
+          cp "$GITHUB_WORKSPACE/tests/fixtures/credentials/before/build.yml" .github/workflows/
+          git add -A
+          if pre-commit try-repo "$GITHUB_WORKSPACE" workflow-autofix-fix --all-files; then
+            echo "::error::expected the fix hook to report modified files"; exit 1
+          fi
+          grep -q "persist-credentials: false" .github/workflows/build.yml

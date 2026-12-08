@@ -1,0 +1,17 @@
+# Hooks for https://pre-commit.com. Both use the workflow-autofix console
+# script from this repo (standard library only, no dependencies).
+- id: workflow-autofix
+  name: workflow-autofix (check workflows)
+  description: Fail on unpinned actions, script injection or persisted checkout credentials in GitHub Actions workflows.
+  entry: workflow-autofix check
+  language: python
+  files: ^\.github/workflows/.*\.ya?ml$
+  pass_filenames: false
+
+- id: workflow-autofix-fix
+  name: workflow-autofix (fix workflows locally)
+  description: Opt-in. Apply the safe fixes to your local workflow files. Never commits, pushes or opens PRs.
+  entry: workflow-autofix fix
+  language: python
+  files: ^\.github/workflows/.*\.ya?ml$
+  pass_filenames: false

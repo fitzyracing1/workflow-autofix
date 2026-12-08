@@ -1,0 +1,27 @@
+name: Triage
+on:
+  issues:
+    types: [opened]
+  pull_request_target:
+
+permissions:
+  contents: read
+
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Echo title
+        run: |
+          echo "New issue: ${{ github.event.issue.title }}"
+          # body follows
+          printf '%s\n' ${{ github.event.issue.body }}
+          echo "again ${{ github.event.issue.title }} and ${{ github.event.issue.number }}"
+      - name: Branch
+        env:
+          EXISTING: "1"
+        run: git log --oneline -1 origin/${{ github.head_ref }}
+      - name: PR title in a subshell
+        run: |
+          title="$(echo "${{ github.event.pull_request.title }}")"
+          echo "$title"

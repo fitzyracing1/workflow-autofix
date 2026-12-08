@@ -1,0 +1,31 @@
+name: Unsafe to rewrite
+on: issue_comment
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo '${{ github.event.comment.body }}'
+      - run: |
+          cat <<EOF
+          ${{ github.event.comment.body }}
+          EOF
+      - run: echo "${{ github.event.comment.body || 'none' }}"
+      - run: echo "${{ toJSON(github.event.issue.title) }}"
+      - run: "echo ${{ github.event.issue.title }}"
+      - shell: python
+        run: print("${{ github.event.issue.title }}")
+  windows:
+    runs-on: windows-latest
+    steps:
+      - run: echo "${{ github.event.issue.title }}"
+  matrix:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - run: echo "${{ github.event.issue.title }}"

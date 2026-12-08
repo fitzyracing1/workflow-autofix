@@ -1,0 +1,897 @@
+#!/usr/bin/env python3
+"""workflow-autofix: find and fix three common GitHub Actions workflow problems.
+
+Checks (select with --checks, default all):
+  pin          actions referenced by a tag or branch instead of a full commit SHA.
+               Fix: `uses: owner/repo@v4` -> `uses: owner/repo@<sha> # v4`, only when the
+               tag resolves through the GitHub API (gh, then unauthenticated HTTPS).
+  injection    untrusted `${{ github.event.* }}` / `github.head_ref` expressions pasted
+               into a `run:` script. Fix: move each into a step-level `env:` variable and
+               reference it as "${VAR}" in the script.
+  credentials  `actions/checkout` without `persist-credentials: false`.
+               Fix: add it, unless a later step in the job pushes or commits (reported only).
+
+Modes
+  check  report findings (exit 1 if any). Never touches the network or files.
+  diff   print a unified diff of the fixes that are safe to apply. Writes nothing.
+  fix    write those fixes to local files. Local only: never runs git, pushes or opens PRs.
+
+Every fix is conservative: when the tool can't be sure a rewrite keeps the workflow's
+behaviour, it reports the finding and leaves the text alone. Edits are text-based, so
+comments, quoting and key order are preserved. Standard library only.
+"""
+from __future__ import annotations
+
+import argparse
+import difflib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+
+__version__ = "0.1.0"
+
+ALL_CHECKS = ("pin", "injection", "credentials")
+
+# --------------------------------------------------------------------------- findings
+
+
+@dataclass
+class Finding:
+    file: str
+    line: int
+    check: str
+    code: str
+    message: str
+    job: str | None = None
+    fixable: bool | None = None  # None = not evaluated (check mode never resolves SHAs)
+
+    def as_dict(self) -> dict:
+        return {"file": self.file, "line": self.line, "check": self.check, "code": self.code,
+                "message": self.message, "job": self.job, "fixable": self.fixable}
+
+
+# --------------------------------------------------------------------------- YAML-ish structure
+
+BLOCK_SCALAR_RE = re.compile(r"^(\s*)(?:-\s+)?([^\s#'\"][^:#]*?|'[^']*'|\"[^\"]*\"):\s*([|>])([-+0-9]*)\s*(?:#.*)?$")
+KEY_RE = re.compile(r"^(\s*)(-\s+)?([A-Za-z_][\w.-]*|'[^']*'|\"[^\"]*\"):(?:\s+(.*?))?\s*$")
+
+
+def indent_of(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def is_blank_or_comment(line: str) -> bool:
+    s = line.strip()
+    return s == "" or s.startswith("#")
+
+
+def strip_comment(value: str) -> str:
+    """Drop a trailing ` # comment` from a plain/quoted scalar value."""
+    out, q = [], None
+    for i, ch in enumerate(value):
+        if q:
+            if ch == q:
+                q = None
+        elif ch in "'\"" and (i == 0 or value[i - 1] in " \t"):
+            q = ch
+        elif ch == "#" and (i == 0 or value[i - 1] in " \t"):
+            break
+        out.append(ch)
+    return "".join(out).strip()
+
+
+def unquote(v: str) -> str:
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+        return v[1:-1]
+    return v
+
+
+def scalar_mask(lines: list[str]) -> list[bool]:
+    """True for lines that are content of a block scalar (`key: |` / `key: >`)."""
+    mask = [False] * len(lines)
+    i = 0
+    while i < len(lines):
+        m = BLOCK_SCALAR_RE.match(lines[i].rstrip("\n"))
+        if m and not mask[i]:
+            # the key's own indent: after a "- " the key sits 2 further in
+            raw = lines[i]
+            key_indent = indent_of(raw)
+            if raw.lstrip(" ").startswith("-"):
+                key_indent += len(raw.lstrip(" ")) - len(raw.lstrip(" ")[1:].lstrip(" "))
+            j = i + 1
+            while j < len(lines):
+                ln = lines[j]
+                if ln.strip() == "" or indent_of(ln) > key_indent:
+                    mask[j] = True
+                    j += 1
+                else:
+                    break
+            # trailing blank lines are not content we care about
+            k = j - 1
+            while k > i and lines[k].strip() == "":
+                mask[k] = False
+                k -= 1
+            i = j
+            continue
+        i += 1
+    return mask
+
+
+@dataclass
+class Key:
+    name: str
+    line: int          # line index of the key
+    indent: int        # column of the key
+    value: str         # inline value (comment stripped), '' if block
+    raw_value: str     # inline value as written
+    end: int           # exclusive end line of the key's value (block children / scalar)
+    scalar_style: str = ""  # '|' or '>' (with indicators) for block scalars
+
+
+def mapping_keys(lines: list[str], mask: list[bool], start: int, end: int, indent: int,
+                 first_line_offset: int | None = None) -> dict[str, Key]:
+    """Keys of the mapping whose keys sit at column `indent` within [start, end).
+
+    `first_line_offset`: the mapping starts on a `- ` line (a list item); its first
+    key sits at that column of `lines[start]`.
+    """
+    keys: dict[str, Key] = {}
+    order: list[Key] = []
+    for i in range(start, end):
+        if mask[i] or is_blank_or_comment(lines[i]):
+            continue
+        ln = lines[i].rstrip("\n")
+        if i == start and first_line_offset is not None:
+            body = ln[first_line_offset:]
+            col = first_line_offset
+        else:
+            if indent_of(ln) != indent:
+                continue
+            body = ln[indent:]
+            col = indent
+        m = re.match(r"([A-Za-z_][\w.-]*|'[^']*'|\"[^\"]*\"):(?:\s+(.*?))?\s*$", body)
+        if not m:
+            continue
+        name = unquote(m.group(1))
+        raw = m.group(2) or ""
+        val = strip_comment(raw)
+        style = ""
+        sm = re.match(r"^([|>][-+0-9]*)$", val)
+        if sm:
+            style = sm.group(1)
+        k = Key(name, i, col, val if not style else "", raw, end, style)
+        keys[name] = k
+        order.append(k)
+    for a, b in zip(order, order[1:]):
+        a.end = b.line
+    # trim trailing blank/comment lines from each key's extent
+    for k in order:
+        e = k.end
+        while e - 1 > k.line and is_blank_or_comment(lines[e - 1]) and not mask[e - 1]:
+            e -= 1
+        k.end = e
+    return keys
+
+
+def child_indent(lines: list[str], mask: list[bool], start: int, end: int) -> int | None:
+    for i in range(start, end):
+        if not is_blank_or_comment(lines[i]):
+            return indent_of(lines[i])
+    return None
+
+
+@dataclass
+class Step:
+    start: int
+    end: int
+    dash_indent: int
+    key_indent: int
+    keys: dict[str, Key] = field(default_factory=dict)
+    index: int = 0
+
+    @property
+    def uses(self) -> str:
+        k = self.keys.get("uses")
+        return unquote(k.value) if k else ""
+
+
+@dataclass
+class Job:
+    name: str
+    line: int
+    start: int
+    end: int
+    keys: dict[str, Key]
+    steps: list[Step]
+
+
+@dataclass
+class Workflow:
+    lines: list[str]
+    mask: list[bool]
+    top: dict[str, Key]
+    jobs: list[Job]
+
+
+def parse_steps(lines, mask, steps_key: Key) -> list[Step]:
+    s, e = steps_key.line + 1, steps_key.end
+    d = None
+    for i in range(s, e):
+        if mask[i] or is_blank_or_comment(lines[i]):
+            continue
+        if lines[i].lstrip(" ").startswith("-"):
+            d = indent_of(lines[i])
+        break
+    if d is None:
+        return []
+    starts = [i for i in range(s, e) if not mask[i] and indent_of(lines[i]) == d
+              and re.match(r"^\s*-(\s|$)", lines[i])]
+    steps = []
+    for n, st in enumerate(starts):
+        en = starts[n + 1] if n + 1 < len(starts) else e
+        # end at a dedent below the dash (not counting comments/scalars)
+        for i in range(st + 1, en):
+            if not mask[i] and not is_blank_or_comment(lines[i]) and indent_of(lines[i]) <= d:
+                en = i
+                break
+        while en - 1 > st and is_blank_or_comment(lines[en - 1]) and not mask[en - 1]:
+            en -= 1
+        first = lines[st]
+        after_dash = len(first) - len(first[d + 1:].lstrip(" "))
+        if first[d + 1:].strip() == "" or first[d + 1:].lstrip().startswith("#"):
+            ki = child_indent(lines, mask, st + 1, en) or d + 2
+            keys = mapping_keys(lines, mask, st + 1, en, ki)
+        elif first[d + 1:].lstrip().startswith("{"):
+            ki = after_dash
+            keys = {}  # flow-style step: not analysed
+        else:
+            ki = after_dash
+            keys = mapping_keys(lines, mask, st, en, ki, first_line_offset=ki)
+        steps.append(Step(st, en, d, ki, keys, n))
+    return steps
+
+
+def parse(text: str) -> Workflow:
+    lines = text.splitlines(keepends=True)
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    mask = scalar_mask(lines)
+    top = mapping_keys(lines, mask, 0, len(lines), 0)
+    jobs: list[Job] = []
+    jk = top.get("jobs")
+    if jk:
+        ji = child_indent(lines, mask, jk.line + 1, jk.end)
+        if ji is not None and ji > 0:
+            jmap = mapping_keys(lines, mask, jk.line + 1, jk.end, ji)
+            for name, k in jmap.items():
+                ci = child_indent(lines, mask, k.line + 1, k.end)
+                keys = mapping_keys(lines, mask, k.line + 1, k.end, ci) if ci else {}
+                steps = parse_steps(lines, mask, keys["steps"]) if "steps" in keys else []
+                jobs.append(Job(name, k.line, k.line, k.end, keys, steps))
+    return Workflow(lines, mask, top, jobs)
+
+
+def sub_keys(wf: Workflow, k: Key) -> dict[str, Key]:
+    ci = child_indent(wf.lines, wf.mask, k.line + 1, k.end)
+    if ci is None or ci <= k.indent:
+        return {}
+    return mapping_keys(wf.lines, wf.mask, k.line + 1, k.end, ci)
+
+
+def key_block_text(wf: Workflow, k: Key) -> str:
+    return k.raw_value + "\n" + "".join(wf.lines[k.line + 1:k.end])
+
+
+# --------------------------------------------------------------------------- pin
+
+USES_LINE_RE = re.compile(
+    r"^(?P<pre>\s*(?:-\s+)?uses:\s*)(?P<q>['\"]?)(?P<ref>[^'\"\s#]+)(?P=q)(?P<post>\s*(?:#(?P<comment>.*))?)$")
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def split_action_ref(ref: str):
+    """'owner/repo/sub/path@v4' -> ('owner', 'repo', 'v4'), or None if not pinnable."""
+    if ref.startswith("./") or ref.startswith("docker://") or "${{" in ref or "@" not in ref:
+        return None
+    path, _, version = ref.rpartition("@")
+    parts = path.split("/")
+    if len(parts) < 2 or not parts[0] or not parts[1]:
+        return None
+    return parts[0], parts[1], version
+
+
+class Resolver:
+    """Resolve a tag to the commit SHA it points at. Branches are never pinned."""
+
+    def __init__(self, sha_map: dict[str, str] | None = None, offline: bool = False):
+        self.sha_map = sha_map or {}
+        self.offline = offline
+        self.cache: dict[str, tuple[str | None, str]] = {}
+
+    def resolve(self, owner: str, repo: str, ref: str) -> tuple[str | None, str]:
+        """Return (sha, why). sha is None when it can't (or shouldn't) be pinned."""
+        key = f"{owner}/{repo}@{ref}"
+        if key in self.cache:
+            return self.cache[key]
+        if key in self.sha_map:
+            v = self.sha_map[key]
+            res = (v, "sha map") if v and SHA_RE.match(v) else (None, "not a tag (branch or unknown ref); pin it by hand")
+        elif self.offline:
+            res = (None, "offline: SHA not resolved")
+        else:
+            res = self._resolve_api(owner, repo, ref)
+        self.cache[key] = res
+        return res
+
+    def _api(self, path: str):
+        """GET https://api.github.com/<path> -> (status, json). gh first, then anonymous."""
+        if shutil.which("gh"):
+            try:
+                p = subprocess.run(["gh", "api", "-H", "Accept: application/vnd.github+json", path],
+                                   capture_output=True, text=True, timeout=30)
+                if p.returncode == 0:
+                    return 200, json.loads(p.stdout or "null")
+                if "Not Found" in (p.stderr or "") or "HTTP 404" in (p.stderr or ""):
+                    return 404, None
+            except (OSError, subprocess.SubprocessError, ValueError):
+                pass
+        req = urllib.request.Request("https://api.github.com/" + path, headers={
+            "Accept": "application/vnd.github+json", "User-Agent": "workflow-autofix"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            return e.code, None
+        except (urllib.error.URLError, OSError, ValueError):
+            return 0, None
+
+    def _resolve_api(self, owner, repo, ref):
+        from urllib.parse import quote
+        st, data = self._api(f"repos/{owner}/{repo}/git/ref/tags/{quote(ref, safe='')}")
+        if st == 404:
+            return None, "not a tag (branch or unknown ref); pin it by hand"
+        if st != 200 or not isinstance(data, dict):
+            return None, "could not reach the GitHub API to resolve the tag"
+        obj = data.get("object") or {}
+        sha, typ = obj.get("sha"), obj.get("type")
+        for _ in range(5):  # annotated tags (possibly nested) -> commit
+            if typ != "tag":
+                break
+            st, tag = self._api(f"repos/{owner}/{repo}/git/tags/{sha}")
+            if st != 200 or not isinstance(tag, dict):
+                return None, "could not dereference the annotated tag"
+            obj = tag.get("object") or {}
+            sha, typ = obj.get("sha"), obj.get("type")
+        if typ != "commit" or not sha or not SHA_RE.match(sha):
+            return None, "tag does not point at a commit"
+        return sha, "GitHub API"
+
+
+def check_pin(wf: Workflow, path: str, resolver: Resolver | None):
+    findings, edits = [], {}
+    job_at = _job_lookup(wf)
+    for i, ln in enumerate(wf.lines):
+        if wf.mask[i]:
+            continue
+        m = USES_LINE_RE.match(ln.rstrip("\n"))
+        if not m:
+            continue
+        ref = m.group("ref")
+        parts = split_action_ref(ref)
+        if not parts:
+            continue
+        owner, repo, version = parts
+        if SHA_RE.match(version):
+            continue
+        f = Finding(path, i + 1, "pin", "unpinned",
+                    f"`{ref}` is pinned to a mutable ref; pin it to a full commit SHA", job_at(i))
+        if resolver is not None:
+            sha, why = resolver.resolve(owner, repo, version)
+            if sha:
+                f.fixable = True
+                comment = m.group("comment")
+                tail = f" # {version}" + (f" #{comment}" if comment and comment.strip() != version else "")
+                q = m.group("q")
+                new_ref = ref[: -len(version)] + sha
+                edits[i] = f"{m.group('pre')}{q}{new_ref}{q}{tail}\n"
+            else:
+                f.fixable = False
+                f.message += f" (not fixed: {why})"
+        findings.append(f)
+    return findings, edits
+
+
+# --------------------------------------------------------------------------- injection
+
+UNTRUSTED = [
+    r"github\.head_ref",
+    r"github\.event\.(issue|pull_request|discussion)\.(title|body)",
+    r"github\.event\.(comment|review|review_comment)\.body",
+    r"github\.event\.pull_request\.head\.(ref|label|repo\.default_branch)",
+    r"github\.event\.pages\b.*\.page_name",
+    r"github\.event\.(head_commit|commits\b.*?)\.(message|author\.(email|name))",
+    r"github\.event\.workflow_run\.(head_branch|display_title|head_commit\.(message|author\.(email|name))"
+    r"|head_repository\.description|pull_requests\b.*\.head\.ref)",
+    r"github\.event\.(check_suite|check_run\.check_suite)\.head_branch",
+]
+UNTRUSTED_RE = re.compile(r"(?<![\w.])(" + "|".join(UNTRUSTED) + r")(?![\w])")
+EXPR_RE = re.compile(r"\$\{\{(.*?)\}\}", re.S)
+SIMPLE_PATH_RE = re.compile(r"^[A-Za-z_][\w-]*(\.[A-Za-z_][\w-]*)+$")
+
+
+def env_name_for(expr: str) -> str:
+    e = expr.strip()
+    if e == "github.head_ref":
+        return "HEAD_REF"
+    e = re.sub(r"^github\.event\.", "", e)
+    e = e.replace("pull_request", "pr")
+    return re.sub(r"[^A-Za-z0-9]+", "_", e).strip("_").upper()
+
+
+def shell_contexts(script: str):
+    """Yield (start, end, expr, context) for each ${{ }} in a bash/sh script.
+
+    context: 'plain', 'dq' (inside "..."), or 'unsafe' (single quotes, heredocs,
+    backticks, arithmetic, or anything this small lexer can't be sure about).
+    """
+    out = []
+    unsafe_all = "<<" in script or "`" in script or "$((" in script
+    stack = ["plain"]  # quoting state stack; "$(" pushes a fresh plain state
+    i, n = 0, len(script)
+    at_word_start = True
+    while i < n:
+        if script.startswith("${{", i):
+            j = script.find("}}", i + 3)
+            if j < 0:
+                break
+            ctx = "unsafe" if unsafe_all else stack[-1]
+            if ctx == "sq":
+                ctx = "unsafe"
+            out.append((i, j + 2, script[i + 3:j], ctx))
+            i = j + 2
+            at_word_start = False
+            continue
+        ch = script[i]
+        st = stack[-1]
+        if st == "sq":
+            if ch == "'":
+                stack[-1] = "plain"
+            i += 1
+            continue
+        if ch == "\\":
+            i += 2
+            at_word_start = False
+            continue
+        if st == "dq":
+            if ch == '"':
+                stack[-1] = "plain"
+            elif script.startswith("$(", i):
+                stack.append("plain")
+                i += 2
+                continue
+            i += 1
+            continue
+        # plain
+        if ch == "#" and at_word_start:
+            j = script.find("\n", i)
+            # expressions in comments are still expanded by Actions; treat as plain
+            seg_end = n if j < 0 else j
+            for m in re.finditer(r"\$\{\{(.*?)\}\}", script[i:seg_end]):
+                out.append((i + m.start(), i + m.end(), m.group(1), "unsafe" if unsafe_all else "plain"))
+            i = seg_end
+            continue
+        if ch == "'":
+            stack[-1] = "sq"
+        elif ch == '"':
+            stack[-1] = "dq"
+        elif script.startswith("$(", i):
+            stack.append("plain")
+            i += 2
+            at_word_start = True
+            continue
+        elif ch == ")" and len(stack) > 1:
+            stack.pop()
+        at_word_start = ch in " \t\n;&|("
+        i += 1
+    return out
+
+
+def step_shell(wf: Workflow, job: Job, step: Step) -> tuple[str | None, str | None]:
+    """(shell, reason-if-unknown). Returns ('bash', None) when the script runs in bash/sh."""
+    def shell_from_defaults(keys):
+        d = keys.get("defaults")
+        if not d:
+            return None
+        r = sub_keys(wf, d).get("run")
+        if not r:
+            return None
+        s = sub_keys(wf, r).get("shell")
+        return unquote(s.value) if s else None
+
+    sh = None
+    if "shell" in step.keys:
+        sh = unquote(step.keys["shell"].value)
+    else:
+        sh = shell_from_defaults(job.keys) or shell_from_defaults(wf.top)
+    if sh:
+        if re.match(r"^(bash|sh)(\s|$)", sh):
+            return "bash", None
+        return None, f"runs in `{sh}`, not bash/sh"
+    ro = job.keys.get("runs-on")
+    if not ro:
+        return None, "no runs-on (default shell unknown)"
+    text = key_block_text(wf, ro).lower()
+    if "${{" in text:
+        return None, "runs-on is an expression, so the default shell could be pwsh on Windows"
+    if "windows" in text:
+        return None, "Windows runner (default shell is pwsh)"
+    if "self-hosted" in text and not re.search(r"linux|macos|ubuntu", text):
+        return None, "self-hosted runner of unknown OS"
+    return "bash", None
+
+
+def check_injection(wf: Workflow, path: str):
+    findings, edits, inserts = [], {}, []
+    file_text = "".join(wf.lines)
+    for job in wf.jobs:
+        for step in job.steps:
+            rk = step.keys.get("run")
+            if not rk:
+                continue
+            # gather script lines
+            if rk.scalar_style:
+                body_lines = list(range(rk.line + 1, rk.end))
+                inline = False
+            else:
+                body_lines = [rk.line]
+                inline = True
+            hits = []
+            for li in body_lines:
+                for m in EXPR_RE.finditer(wf.lines[li]):
+                    if UNTRUSTED_RE.search(m.group(1)):
+                        hits.append((li, m))
+            if not hits:
+                continue
+            shell, why = step_shell(wf, job, step)
+            reason = why
+            if not reason and inline:
+                v = rk.raw_value.strip()
+                if v.startswith(("'", '"')):
+                    reason = "run: is a quoted YAML string"
+            if not reason and rk.scalar_style.endswith("+"):
+                reason = "run: uses a keep (`|+`) block scalar"
+            env_k = step.keys.get("env")
+            env_map: dict[str, str] = {}
+            if not reason and env_k:
+                if env_k.value:
+                    reason = "step env: is written inline"
+                else:
+                    for n, k in sub_keys(wf, env_k).items():
+                        env_map[n] = k.value
+            # lex the script as one string, mapping offsets back to lines
+            offsets, script = [], ""
+            for li in body_lines:
+                ln = wf.lines[li]
+                if inline:
+                    col = ln.index("run:") + 4
+                    offsets.append((len(script), li, col))
+                    script += ln[col:]
+                else:
+                    offsets.append((len(script), li, 0))
+                    script += ln
+            ctxs = shell_contexts(script) if not reason else []
+
+            def locate(pos):
+                for s, li, col in reversed(offsets):
+                    if pos >= s:
+                        return li, col + pos - s
+                return offsets[0][1], 0
+
+            new_env: dict[str, str] = {}  # name -> expr
+            step_edits: list[tuple[int, int, int, str]] = []
+            step_findings = []
+            for (s, e, expr, ctx) in (ctxs if ctxs else [(None, None, m.group(1), "unsafe") for _, m in hits]):
+                if not UNTRUSTED_RE.search(expr):
+                    continue
+                e_clean = expr.strip()
+                if s is not None:
+                    li, col = locate(s)
+                else:
+                    li = next(li for li, m in hits if m.group(1) == expr)
+                f = Finding(path, li + 1, "injection", "untrusted-expression",
+                            f"`${{{{ {e_clean} }}}}` is untrusted input pasted into a run: script (script injection)",
+                            job.name)
+                why2 = reason
+                if not why2 and ctx == "unsafe":
+                    why2 = "inside single quotes, a heredoc, backticks or a nested command the tool can't rewrite safely"
+                if not why2 and not SIMPLE_PATH_RE.match(e_clean):
+                    why2 = "expression is not a plain context value (uses functions, operators or wildcards)"
+                if why2:
+                    f.fixable = False
+                    f.message += f" (not fixed: {why2})"
+                    step_findings.append(f)
+                    continue
+                name = next((n for n, v in env_map.items() if v.replace(" ", "") == "${{" + e_clean + "}}"), None)
+                if not name:
+                    name = next((n for n, x in new_env.items() if x == e_clean), None)
+                if not name:
+                    base = env_name_for(e_clean)
+                    name, k = base, 1
+                    while re.search(r"(?<![\w])" + re.escape(name) + r"(?![\w])", file_text) or name in new_env or name in env_map:
+                        k += 1
+                        name = f"{base}_{k}"
+                    new_env[name] = e_clean
+                f.fixable = True
+                rep = "${" + name + "}" if ctx == "dq" else '"${' + name + '}"'
+                step_edits.append((li, col, col + (e - s), rep))
+                step_findings.append(f)
+            findings.extend(step_findings)
+            if not step_edits:
+                continue
+            for li, a, b, rep in step_edits:
+                edits.setdefault(li, []).append((a, b, rep))
+            # env insertion
+            if env_k:
+                ks = sub_keys(wf, env_k)
+                if ks:
+                    last = max(k.end for k in ks.values())
+                    ci = next(iter(ks.values())).indent
+                else:
+                    last, ci = env_k.line + 1, step.key_indent + 2
+                block = [f"{' ' * ci}{n}: ${{{{ {x} }}}}\n" for n, x in new_env.items()]
+                inserts.append((last, block))
+            else:
+                ki = step.key_indent
+                block = [f"{' ' * ki}env:\n"] + [f"{' ' * (ki + 2)}{n}: ${{{{ {x} }}}}\n" for n, x in new_env.items()]
+                inserts.append((step.end, block))
+    return findings, edits, inserts
+
+
+# --------------------------------------------------------------------------- credentials
+
+PUSHES_RE = re.compile(
+    r"\bgit\s+(push|commit|tag\b[^\n]*&&[^\n]*push|fetch|pull|remote|submodule|ls-remote)\b"
+    r"|stefanzweifel/git-auto-commit-action|EndBug/add-and-commit|planetscale/ghcommit-action"
+    r"|peter-evans/create-pull-request|ad-m/github-push-action|JamesIves/github-pages-deploy-action"
+    r"|peaceiris/actions-gh-pages|changesets/action|semantic-release|release-it|lerna\s+(publish|version)"
+    r"|standard-version|npm\s+version|mvn[^\n]*release:|cargo[- ]release|gh-pages\b|git-auto-commit"
+    r"|uses:\s*['\"]?\./", re.I)
+
+
+def check_credentials(wf: Workflow, path: str):
+    findings, inserts = [], []
+    for job in wf.jobs:
+        for step in job.steps:
+            u = step.uses
+            if not re.match(r"^actions/checkout@", u, re.I):
+                continue
+            w = step.keys.get("with")
+            wkeys = sub_keys(wf, w) if w and not w.value else {}
+            pc = wkeys.get("persist-credentials")
+            if pc is not None:
+                continue  # explicit choice (false is the fix; true is an acknowledged need)
+            if w and w.value:
+                if "persist-credentials" in w.value:
+                    continue
+            f = Finding(path, step.keys["uses"].line + 1, "credentials", "persisted-credentials",
+                        "actions/checkout leaves the token in .git/config; add `persist-credentials: false`",
+                        job.name)
+            later = "".join("".join(wf.lines[s.start:s.end]) for s in job.steps[step.index + 1:])
+            m = PUSHES_RE.search(later)
+            if m:
+                f.fixable = False
+                f.message += (f" (not fixed: a later step uses git credentials (`{m.group(0).strip()}`); "
+                              "set `persist-credentials: true` explicitly if that's intended, or pass a token to that step)")
+            elif w and w.value:
+                f.fixable = False
+                f.message += " (not fixed: with: is written inline)"
+            else:
+                f.fixable = True
+                if w:
+                    if wkeys:
+                        last = max(k.end for k in wkeys.values())
+                        ci = next(iter(wkeys.values())).indent
+                    else:
+                        last, ci = w.line + 1, step.key_indent + 2
+                    inserts.append((last, [f"{' ' * ci}persist-credentials: false\n"]))
+                else:
+                    ki = step.key_indent
+                    inserts.append((step.end, [f"{' ' * ki}with:\n", f"{' ' * (ki + 2)}persist-credentials: false\n"]))
+            findings.append(f)
+    return findings, inserts
+
+
+# --------------------------------------------------------------------------- driver
+
+
+def _job_lookup(wf: Workflow):
+    def f(i):
+        for j in wf.jobs:
+            if j.start <= i < j.end:
+                return j.name
+        return None
+    return f
+
+
+def analyze(text: str, path: str, checks=ALL_CHECKS, resolver: Resolver | None = None):
+    """Return (findings, fixed_text). `resolver=None` means: don't resolve pins (check mode)."""
+    findings: list[Finding] = []
+    new = text
+    if "injection" in checks:
+        wf = parse(new)
+        fs, edits, inserts = check_injection(wf, path)
+        findings += fs
+        new = _apply(wf.lines, {}, edits, inserts)
+    if "credentials" in checks:
+        wf = parse(new)
+        fs, inserts = check_credentials(wf, path)
+        findings += fs
+        new = _apply(wf.lines, {}, {}, inserts)
+    if "pin" in checks:
+        wf = parse(new)
+        fs, line_edits = check_pin(wf, path, resolver)
+        findings += fs
+        new = _apply(wf.lines, line_edits, {}, [])
+    if text and not text.endswith("\n") and new.endswith("\n"):
+        new = new[:-1]  # parse() adds a final newline; keep the file's original ending
+    return findings, new
+
+
+def _apply(lines, line_repl: dict, span_edits: dict, inserts: list) -> str:
+    out = list(lines)
+    for li, spans in span_edits.items():
+        s = out[li]
+        for a, b, rep in sorted(spans, reverse=True):
+            s = s[:a] + rep + s[b:]
+        out[li] = s
+    for li, rep in line_repl.items():
+        out[li] = rep
+    for at, block in sorted(inserts, key=lambda x: x[0], reverse=True):
+        out[at:at] = block
+    return "".join(out)
+
+
+def findings_for(text: str, path: str, checks, resolver):
+    """Findings with line numbers from the original text (each check run on the original)."""
+    out = []
+    for c in ALL_CHECKS:
+        if c in checks:
+            fs, _ = analyze(text, path, (c,), resolver)
+            out += fs
+    return out
+
+
+def workflow_files(root: str) -> list[str]:
+    if os.path.isfile(root):
+        return [root] if root.endswith((".yml", ".yaml")) else []
+    wf = os.path.join(root, ".github", "workflows")
+    if os.path.isdir(root) and os.path.basename(os.path.normpath(root)) == "workflows":
+        wf = root
+    elif not os.path.isdir(wf):
+        if os.path.isdir(root) and not os.path.isdir(os.path.join(root, ".github")):
+            wf = root
+        else:
+            return []
+    return [os.path.join(wf, n) for n in sorted(os.listdir(wf)) if n.endswith((".yml", ".yaml"))]
+
+
+def rel(path: str) -> str:
+    try:
+        return os.path.relpath(path)
+    except ValueError:
+        return path
+
+
+def parse_checks(value: str) -> tuple[str, ...]:
+    items = [c.strip().lower() for c in (value or "").split(",") if c.strip()]
+    if not items or items == ["all"]:
+        return ALL_CHECKS
+    bad = [c for c in items if c not in ALL_CHECKS]
+    if bad:
+        raise argparse.ArgumentTypeError(f"unknown check(s): {', '.join(bad)} (use {', '.join(ALL_CHECKS)})")
+    return tuple(c for c in ALL_CHECKS if c in items)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="workflow-autofix",
+        description="Find and fix unpinned actions, script injection and persisted checkout credentials "
+                    "in GitHub Actions workflows. Edits local files only (fix mode); never pushes or opens PRs.")
+    ap.add_argument("mode", choices=["check", "diff", "fix"],
+                    help="check: report (exit 1 on findings, offline); diff: print the safe fixes; fix: write them locally")
+    ap.add_argument("paths", nargs="*", default=["."], help="repo root(s), workflows dir(s) or workflow file(s)")
+    ap.add_argument("--checks", type=parse_checks, default=ALL_CHECKS,
+                    help="comma list of: pin, injection, credentials (default: all)")
+    ap.add_argument("--json", action="store_true", help="machine-readable findings")
+    ap.add_argument("--github", action="store_true", help="emit GitHub annotations (automatic when GITHUB_ACTIONS=true)")
+    ap.add_argument("--warn-only", action="store_true", help="check mode: annotate as warnings and exit 0")
+    ap.add_argument("--offline", action="store_true", help="diff/fix: don't resolve tags; pin findings are reported only")
+    ap.add_argument("--sha-map", metavar="FILE",
+                    help="JSON {\"owner/repo@tag\": \"<sha>\"} used before the GitHub API (air-gapped use and tests)")
+    ap.add_argument("--version", action="version", version=f"workflow-autofix {__version__}")
+    args = ap.parse_args(argv)
+
+    annotate = args.github or os.environ.get("GITHUB_ACTIONS") == "true"
+    files: list[str] = []
+    for p in args.paths or ["."]:
+        files.extend(workflow_files(p))
+    files = list(dict.fromkeys(files))
+    if not files:
+        if args.json:
+            print("[]")
+        else:
+            print("workflow-autofix: no workflow files found under .github/workflows/")
+        return 0
+
+    resolver = None
+    if args.mode in ("diff", "fix"):
+        sha_map = {}
+        if args.sha_map:
+            with open(args.sha_map, encoding="utf-8") as fh:
+                sha_map = json.load(fh)
+        resolver = Resolver(sha_map, offline=args.offline)
+
+    all_findings: list[Finding] = []
+    changed: list[str] = []
+    for f in files:
+        with open(f, encoding="utf-8") as fh:
+            text = fh.read()
+        all_findings += findings_for(text, rel(f), args.checks, resolver)
+        if args.mode in ("diff", "fix"):
+            _, new = analyze(text, rel(f), args.checks, resolver)
+            if new != text:
+                changed.append(f)
+                if args.mode == "diff":
+                    if args.json:
+                        continue
+                    sys.stdout.writelines(difflib.unified_diff(
+                        text.splitlines(keepends=True), new.splitlines(keepends=True),
+                        fromfile=f"a/{rel(f)}", tofile=f"b/{rel(f)}"))
+                else:
+                    with open(f, "w", encoding="utf-8") as fh:
+                        fh.write(new)
+
+    if args.json:
+        print(json.dumps([x.as_dict() for x in all_findings], indent=2))
+        if args.mode == "check":
+            return 1 if all_findings and not args.warn_only else 0
+        return 0
+
+    out = sys.stdout if args.mode != "diff" else sys.stderr
+    if args.mode == "check":
+        for x in all_findings:
+            loc = f"{x.file}:{x.line}" + (f" (job {x.job})" if x.job else "")
+            print(f"{loc}: [{x.check}/{x.code}] {x.message}")
+            if annotate:
+                level = "warning" if args.warn_only else "error"
+                msg = x.message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                print(f"::{level} file={x.file},line={x.line},title=workflow-autofix {x.check}::{msg}")
+        if not all_findings:
+            print(f"workflow-autofix: {len(files)} workflow file(s) checked ({', '.join(args.checks)}): no findings.")
+        else:
+            print(f"workflow-autofix: {len(all_findings)} finding(s) in {len(files)} workflow file(s). "
+                  "Run `workflow-autofix diff` to see the fixes it can make.")
+        return 1 if all_findings and not args.warn_only else 0
+
+    manual = [x for x in all_findings if x.fixable is False]
+    for x in manual:
+        print(f"workflow-autofix: not fixed {x.file}:{x.line}: [{x.check}] {x.message}", file=out)
+    fixed = sum(1 for x in all_findings if x.fixable)
+    if args.mode == "diff":
+        print(f"workflow-autofix: {fixed} fix(es) proposed, {len(manual)} finding(s) left for manual review.", file=sys.stderr)
+        return 0
+    for f in changed:
+        print(f"workflow-autofix: updated {rel(f)} (local file; review with git diff)")
+    print(f"workflow-autofix: {fixed} fix(es) applied, {len(manual)} finding(s) left for manual review.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

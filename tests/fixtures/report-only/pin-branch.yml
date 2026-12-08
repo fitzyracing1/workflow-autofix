@@ -1,0 +1,12 @@
+name: Branch ref
+on: push
+
+permissions:
+  contents: read
+
+jobs:
+  b:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: octo-org/some-action@main
+      - uses: octo-org/unknown-action@v9

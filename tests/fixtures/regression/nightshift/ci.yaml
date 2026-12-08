@@ -1,0 +1,415 @@
+name: ci
+
+# Every change reaches main through a pull request. A branch need not be up to date with main to
+# merge, so main can hold merges never tested together. Each green run records the tree it tested
+# (tests/tested-tree.sh), and a Release Please pull request runs the full suite whenever main's tree
+# has no record, so every release ships a tested tree.
+on:
+  pull_request:
+
+# Nothing here writes to the repository: the suite reads the tree and reports. Declaring it means
+# a job that starts wanting more fails rather than inheriting whatever the default happens to be.
+# A new commit on a pull request makes its earlier run moot, so that run stops and frees its runners.
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+
+# Path buckets decide which expensive steps run. Required job names (shellcheck, validate,
+# bats (1-3), bats-macos (1-2), windows-native (powershell, 1-2), windows-native (pwsh, 1-2)) always
+# start so a docs-only or Release Please pull request is not left waiting on a check that
+# never reported. Workflow-level `paths` would skip the whole workflow and revive that
+# pending state. A job that only reports a skip runs on Linux, where a runner is available
+# at once. windows-native stays on windows-latest: its steps use shell: powershell / pwsh,
+# which GitHub cannot parse on Ubuntu.
+#
+# The filter matches a file when any one pattern matches it, and a `!` pattern matches every
+# file but the one it names. The plugin tree is therefore filtered in its own step under the
+# `every` quantifier, where a file must match `plugins/**` and each exclusion.
+#
+# What a change can break decides what runs. Code, tests, templates the runtime copies, and the
+# workflow run the full matrix. Plugin prose alone (skills, references, catalog entries) runs the
+# skills contract on shard 1: catalog discovery on both runtimes, references, frontmatter, evals
+# and fixtures. Docs alone run the docs contract: links, paths, named commands and issue forms.
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      suite: ${{ steps.class.outputs.suite }}
+      lint: ${{ steps.class.outputs.lint }}
+      validate: ${{ steps.class.outputs.validate }}
+      docs: ${{ steps.class.outputs.docs }}
+      prose: ${{ steps.class.outputs.prose }}
+      classified_at: ${{ steps.class.outputs.classified_at }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Lint staged files for credentials and personal addresses
+        run: |
+          curl --fail --silent --show-error --location https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o "$RUNNER_TEMP/gitleaks.tar.gz"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+          export PATH="$RUNNER_TEMP:$PATH"
+          python3 tests/lint-privacy.py
+          python3 tests/test-privacy-lint.py
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: listed
+        with:
+          list-files: json
+          filters: |
+            all:
+              - '**'
+      - name: Classify changes
+        id: class
+        env:
+          ALL_FILES: ${{ steps.listed.outputs.all_files }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GH_TOKEN: ${{ github.token }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          set -eu
+          python3 - <<'PY' >"${RUNNER_TEMP}/changed-paths.txt"
+          import json, os
+          raw = os.environ.get("ALL_FILES", "").strip()
+          if not raw:
+              raise SystemExit(0)
+          files = json.loads(raw) if raw.startswith("[") else [line for line in raw.splitlines() if line]
+          print("\n".join(files))
+          PY
+          tests/ci-paths.sh <"${RUNNER_TEMP}/changed-paths.txt" >"${RUNNER_TEMP}/classes.txt"
+          case "$HEAD_REF" in
+            release-please--*)
+              tested=0
+              tests/tested-tree.sh seen "$BASE_SHA" || tested=$?
+              case "$tested" in
+                0) echo "main at $BASE_SHA is a tested tree; the release runs its own checks only." ;;
+                1)
+                  echo "main at $BASE_SHA has no tested-tree record; the release runs the full suite."
+                  sed -i 's/^suite=false$/suite=true/' "${RUNNER_TEMP}/classes.txt"
+                  ;;
+                *) exit "$tested" ;;
+              esac
+              ;;
+          esac
+          cat "${RUNNER_TEMP}/classes.txt" >>"$GITHUB_OUTPUT"
+          printf 'classified_at=%s\n' "$(date +%s)" >>"$GITHUB_OUTPUT"
+
+  shellcheck:
+    needs: changes
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require a successful change classification
+        if: needs.changes.result != 'success'
+        env:
+          CLASSIFICATION: ${{ needs.changes.result }}
+        run: |
+          echo "change classification $CLASSIFICATION"
+          exit 1
+      - name: Skip lint
+        if: needs.changes.outputs.lint != 'true'
+        run: echo 'No shell or workflow paths; shellcheck not executed.'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.changes.outputs.lint == 'true'
+      - name: Install shellcheck
+        if: needs.changes.outputs.lint == 'true'
+        run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - name: Lint every shell script
+        if: needs.changes.outputs.lint == 'true'
+        run: |
+          set -eu
+          chmod +x tests/lint-shell.sh
+          tests/lint-shell.sh
+
+  bats:
+    needs: changes
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - name: Require a successful change classification
+        if: needs.changes.result != 'success'
+        env:
+          CLASSIFICATION: ${{ needs.changes.result }}
+        run: |
+          echo "change classification $CLASSIFICATION"
+          exit 1
+      - name: Skip shard
+        if: needs.changes.outputs.suite != 'true' && ((needs.changes.outputs.docs != 'true' && needs.changes.outputs.prose != 'true') || matrix.shard != 1)
+        run: echo 'No suite paths for this shard.'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.changes.outputs.suite == 'true' || ((needs.changes.outputs.docs == 'true' || needs.changes.outputs.prose == 'true') && matrix.shard == 1)
+      - name: Install bats and shellcheck
+        if: needs.changes.outputs.suite == 'true'
+        run: sudo apt-get update && sudo apt-get install -y bats shellcheck
+      - name: Run bats shard ${{ matrix.shard }}/3
+        if: needs.changes.outputs.suite == 'true'
+        env:
+          NIGHTSHIFT_CLASSIFIED_AT: ${{ needs.changes.outputs.classified_at }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -eu
+          if ! ls tests/*.bats >/dev/null 2>&1; then
+            echo "no bats tests yet"
+            exit 0
+          fi
+          chmod +x tests/run-shard.sh
+          NIGHTSHIFT_SHARD_JOBS="$(getconf _NPROCESSORS_ONLN)"
+          export NIGHTSHIFT_SHARD_JOBS
+          tests/run-shard.sh "$SHARD" 3
+      - name: Install bats
+        if: needs.changes.outputs.suite != 'true' && (needs.changes.outputs.docs == 'true' || needs.changes.outputs.prose == 'true') && matrix.shard == 1
+        run: sudo apt-get update && sudo apt-get install -y bats
+      - name: Run docs contract
+        if: needs.changes.outputs.suite != 'true' && needs.changes.outputs.docs == 'true' && matrix.shard == 1
+        run: |
+          set -eu
+          chmod +x tests/run-docs-contract.sh
+          tests/run-docs-contract.sh
+      - name: Run skills contract
+        if: needs.changes.outputs.suite != 'true' && needs.changes.outputs.prose == 'true' && matrix.shard == 1
+        env:
+          DOCS_CHANGED: ${{ needs.changes.outputs.docs }}
+        run: |
+          set -eu
+          chmod +x tests/run-skills-contract.sh
+          if [ "$DOCS_CHANGED" = "true" ]; then
+            tests/run-skills-contract.sh --skip-shared
+          else
+            tests/run-skills-contract.sh
+          fi
+
+  bats-macos:
+    needs: changes
+    if: always() && !cancelled()
+    runs-on: ${{ needs.changes.outputs.suite == 'true' && 'macos-latest' || 'ubuntu-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - name: Require a successful change classification
+        if: needs.changes.result != 'success'
+        env:
+          CLASSIFICATION: ${{ needs.changes.result }}
+        run: |
+          echo "change classification $CLASSIFICATION"
+          exit 1
+      - name: Skip shard
+        if: needs.changes.outputs.suite != 'true'
+        run: echo 'No suite paths; macOS shard not executed.'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.changes.outputs.suite == 'true'
+      - name: Install bats
+        if: needs.changes.outputs.suite == 'true'
+        run: brew install bats-core
+      - name: Run bats shard ${{ matrix.shard }}/2 under macOS system bash
+        if: needs.changes.outputs.suite == 'true'
+        env:
+          NIGHTSHIFT_CLASSIFIED_AT: ${{ needs.changes.outputs.classified_at }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -eu
+          bats_bin="$(command -v bats)"
+          PATH="/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
+          export PATH
+          command -v bash
+          bash --version
+          chmod +x tests/run-shard.sh
+          NIGHTSHIFT_SHARD_JOBS="$(getconf _NPROCESSORS_ONLN)"
+          export NIGHTSHIFT_SHARD_JOBS
+          tests/run-shard.sh "$SHARD" 2
+
+  windows-native:
+    needs: changes
+    if: always() && !cancelled()
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+        shard: [1, 2]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - name: Require a successful change classification
+        if: needs.changes.result != 'success'
+        env:
+          CLASSIFICATION: ${{ needs.changes.result }}
+        run: |
+          echo "change classification $CLASSIFICATION"
+          exit 1
+      - name: Skip suite
+        if: needs.changes.outputs.suite != 'true'
+        run: echo 'No suite paths; Windows native suite not executed.'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.changes.outputs.suite == 'true'
+      - name: Pick Windows shard ${{ matrix.shard }}/2
+        if: needs.changes.outputs.suite == 'true'
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          temp="$(cygpath -u "$RUNNER_TEMP")"
+          pwsh -NoProfile -NonInteractive -File tests/windows/run.ps1 -ListUnits | tr -d '\r' >"$temp/windows-units"
+          NIGHTSHIFT_SHARD_PLATFORM=windows NIGHTSHIFT_SHARD_FILES="$temp/windows-units" \
+            tests/run-shard.sh "$SHARD" 2 --list >"$temp/windows-shard"
+          cat "$temp/windows-shard"
+      - name: Run native Windows shard ${{ matrix.shard }}/2
+        if: needs.changes.outputs.suite == 'true'
+        env:
+          NIGHTSHIFT_WINDOWS_UNITS: ${{ runner.temp }}/windows-shard
+        run: ./tests/windows/run.ps1
+
+  remote-ssh:
+    needs: changes
+    if: needs.changes.outputs.suite == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Configure an ephemeral OpenSSH target
+        run: |
+          set -eu
+          if ! command -v sshd >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y openssh-server
+          fi
+          install -d -m 700 "$HOME/.ssh"
+          ssh-keygen -q -t ed25519 -N '' -f "$HOME/.ssh/id_ed25519"
+          cp "$HOME/.ssh/id_ed25519.pub" "$HOME/.ssh/authorized_keys"
+          chmod 600 "$HOME/.ssh/authorized_keys"
+          sudo service ssh restart
+          ssh-keyscan -H 127.0.0.1 >>"$HOME/.ssh/known_hosts" 2>/dev/null
+      - name: Cross SSH, disconnect, and verify the remote watchman
+        run: |
+          set -eu
+          mkdir -p artifacts
+          bash tests/environments/run-remote-ssh.sh \
+            "$USER@127.0.0.1" "$GITHUB_WORKSPACE" \
+            >artifacts/remote-ssh-linux.json
+          cmp tests/environments/receipts/remote-ssh-linux.json \
+            artifacts/remote-ssh-linux.json
+      - name: Upload the sanitized receipt
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: environment-remote-ssh
+          path: artifacts/remote-ssh-linux.json
+          if-no-files-found: ignore
+
+  devcontainer:
+    needs: changes
+    if: needs.changes.outputs.suite == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 20
+      - name: Start the checked-in devcontainer
+        run: |
+          npm install -g @devcontainers/cli@0.88.0
+          devcontainer up \
+            --workspace-folder . \
+            --config tests/environments/devcontainer/devcontainer.json
+      - name: Verify the co-located container runtime
+        run: |
+          set -eu
+          mkdir -p artifacts
+          dc_exec() {
+            devcontainer exec \
+              --workspace-folder . \
+              --config tests/environments/devcontainer/devcontainer.json \
+              "$@"
+          }
+          fixture="$(dc_exec mktemp -d /tmp/nightshift-environment.XXXXXX)"
+          cleanup() {
+            dc_exec bash tests/environments/disconnect-watchman.sh cleanup \
+              /workspaces/nightshift "$fixture"
+          }
+          cleanup_best_effort() { cleanup >/dev/null 2>&1 || true; }
+          trap cleanup_best_effort EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          dc_exec bash tests/environments/probe.sh devcontainer /workspaces/nightshift \
+            >artifacts/devcontainer-base.json
+          dc_exec bash tests/environments/disconnect-watchman.sh start \
+            /workspaces/nightshift "$fixture"
+          dc_exec bash tests/environments/disconnect-watchman.sh verify \
+            /workspaces/nightshift "$fixture"
+          cleanup
+          trap - EXIT INT TERM
+          jq '.checks.transportDisconnect = "pass"' \
+            artifacts/devcontainer-base.json >artifacts/devcontainer-linux.json
+          rm -f artifacts/devcontainer-base.json
+          cmp tests/environments/receipts/devcontainer-linux.json \
+            artifacts/devcontainer-linux.json
+      - name: Upload the sanitized receipt
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: environment-devcontainer
+          path: artifacts/devcontainer-linux.json
+          if-no-files-found: ignore
+
+  validate:
+    needs: changes
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require a successful change classification
+        if: needs.changes.result != 'success'
+        env:
+          CLASSIFICATION: ${{ needs.changes.result }}
+        run: |
+          echo "change classification $CLASSIFICATION"
+          exit 1
+      - name: Skip validate
+        if: needs.changes.outputs.validate != 'true'
+        run: echo 'No manifest, runtime, or workflow paths; validate not executed.'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.changes.outputs.validate == 'true'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: needs.changes.outputs.validate == 'true'
+        with:
+          node-version: 20
+      - name: Install Claude Code
+        if: needs.changes.outputs.validate == 'true'
+        run: npm install -g @anthropic-ai/claude-code
+      - name: Validate plugin and marketplace manifests
+        if: needs.changes.outputs.validate == 'true'
+        run: |
+          python3 tests/check-release-versions.py
+          claude plugin validate . --strict
+
+  tested-tree:
+    needs: [changes, shellcheck, bats, bats-macos, windows-native, remote-ssh, devcontainer, validate]
+    if: always() && !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Name the tested tree
+        id: tree
+        run: |
+          set -eu
+          name="$(tests/tested-tree.sh name HEAD)"
+          printf '%s\n' "$GITHUB_SHA" >"${RUNNER_TEMP}/tested-tree.txt"
+          printf 'name=%s\n' "$name" >>"$GITHUB_OUTPUT"
+      - name: Record the tested tree
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.tree.outputs.name }}
+          path: ${{ runner.temp }}/tested-tree.txt
+          retention-days: 30
