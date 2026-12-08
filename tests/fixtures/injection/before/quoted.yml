@@ -1,0 +1,46 @@
+name: Quoted contexts
+on: pull_request_target
+
+permissions:
+  contents: read
+
+jobs:
+  quoted:
+    runs-on: ubuntu-latest
+    steps:
+      - name: single quotes around the whole value
+        run: |
+          git config user.name 'github-actions[bot]'
+          git push origin HEAD:'${{ github.event.pull_request.head.ref }}'
+      - name: single quotes with surrounding text
+        run: echo 'PR title - ${{ github.event.pull_request.title }} (draft)'
+      - name: two expressions in one single-quoted string
+        run: |
+          echo '${{ github.event.pull_request.title }} -> ${{ github.event.pull_request.head.ref }}'
+      - name: unquoted heredoc
+        run: |
+          cat > body.md <<EOF
+          # PR ${{ github.event.pull_request.title }}
+          checked in $(date +%Y)
+          EOF
+          cat body.md
+      - name: heredoc piped on, then more commands
+        run: |
+          cat <<-EOT | tr a-z A-Z
+          ${{ github.event.pull_request.title }}
+          EOT
+          echo 'done'
+      - name: fallback chain inside double quotes in a command substitution
+        run: |
+          SAFE=$(echo "${{ github.head_ref || github.ref_name }}" | sed 's/\//-/g')
+          echo "safe=${SAFE}" >> "$GITHUB_OUTPUT"
+      - name: already-moved value stays as it is
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: echo "$TITLE" 'x'
+      - name: benign single quotes and heredocs are untouched
+        run: |
+          echo 'literal ${HOME} and "double" quotes'
+          cat <<'EOF'
+          nothing ${{ github.sha }} to see here
+          EOF

@@ -8,7 +8,7 @@ tool="$here/src/workflow_autofix/__init__.py"
 
 mode="$(printf '%s' "${WA_MODE:-check}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
 fail_on="$(printf '%s' "${WA_FAIL_ON:-findings}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
-checks="$(printf '%s' "${WA_CHECKS:-pin,injection,credentials}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+checks="$(printf '%s' "${WA_CHECKS:-pin,injection,credentials,pwn-request}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
 path="${WA_PATH:-.github/workflows}"
 
 case "$mode" in

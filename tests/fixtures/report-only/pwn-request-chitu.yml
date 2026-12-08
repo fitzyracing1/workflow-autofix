@@ -1,0 +1,25 @@
+# minimal version of a real "sync PR to GitLab" workflow (thu-pacman/chitu, sync-to-gitlab.yml)
+name: Sync PR to GitLab
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR branch
+        uses: actions/checkout@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v3
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.ref }}
+          persist-credentials: false
+
+      - name: Add GitLab remote
+        run: |
+          git remote add gitlab "https://${GITLAB_USER}:${GITLAB_TOKEN}@gitlab.example.com/group/repo.git"
+        env:
+          GITLAB_USER: ${{ vars.GITLAB_USER_NAME }}
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}

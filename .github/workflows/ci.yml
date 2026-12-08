@@ -58,6 +58,16 @@ jobs:
         run: |
           for c in pin injection credentials; do .venv/bin/workflow-autofix check "tests/fixtures/$c/after"; done
           .venv/bin/workflow-autofix check .
+      - name: pwn-request flags the privileged-checkout fixtures and passes the benign ones
+        run: |
+          for f in tests/fixtures/report-only/pwn-request-*.yml; do
+            if .venv/bin/workflow-autofix check --checks pwn-request "$f"; then
+              echo "::error::expected a pwn-request finding in $f"; exit 1
+            fi
+          done
+          .venv/bin/workflow-autofix check tests/fixtures/pwn-request-ok
+          # opting out via an explicit checks list keeps the old behaviour
+          .venv/bin/workflow-autofix check --checks pin,injection,credentials tests/fixtures/report-only/pwn-request-syknapse.yml
       - name: fix reproduces the "after" fixtures and never touches report-only cases
         run: |
           rm -rf /tmp/rt && cp -r tests/fixtures /tmp/rt
@@ -88,6 +98,36 @@ jobs:
           echo "outcome=$OUTCOME findings=$FINDINGS"
           test "$OUTCOME" = failure
           test "$FINDINGS" -ge 1
+
+  action-pwn-request:
+    name: Action reports pwn-request by default, and not when opted out
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - id: wa
+        continue-on-error: true
+        uses: ./
+        with:
+          path: tests/fixtures/report-only/pwn-request-chitu.yml
+          checks: pwn-request
+      - uses: ./
+        with:
+          path: tests/fixtures/report-only/pwn-request-chitu.yml
+          checks: pin,injection,credentials
+      - uses: ./
+        with:
+          path: tests/fixtures/pwn-request-ok
+      - name: Assert the pwn-request run failed with findings and nothing changed
+        env:
+          OUTCOME: ${{ steps.wa.outcome }}
+          FINDINGS: ${{ steps.wa.outputs.findings }}
+        run: |
+          echo "outcome=$OUTCOME findings=$FINDINGS"
+          test "$OUTCOME" = failure
+          test "$FINDINGS" -ge 1
+          test -z "$(git status --porcelain)"
 
   action-fix-rejected:
     name: Action with mode fix (expect failure, files unchanged)

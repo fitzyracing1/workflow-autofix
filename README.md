@@ -1,6 +1,6 @@
 # workflow-autofix
 
-**Finds *and* fixes three common GitHub Actions security problems: unpinned actions, script injection, and checkout credentials left on disk.** Use it as a **GitHub Action**, a **pre-commit hook**, or a **CLI**. Standard library only, no dependencies.
+**Finds *and* fixes common GitHub Actions security problems: unpinned actions, script injection, and checkout credentials left on disk. Also flags "pwn request" workflows that run a pull request's code with secrets.** Use it as a **GitHub Action**, a **pre-commit hook**, or a **CLI**. Standard library only, no dependencies.
 
 **Used by:** [cnpm/cnpmcore](https://github.com/cnpm/cnpmcore) ([cnpm/cnpmcore#1227](https://github.com/cnpm/cnpmcore/pull/1227), merged Dec 8, 2026)
 
@@ -48,7 +48,7 @@ Start from the [quick start](#quick-start-github-action) above. To show the sugg
         with:
           mode: diff                          # check (default) | diff
           path: .github/workflows
-          checks: pin,injection,credentials   # any comma list (default: all)
+          checks: pin,injection,credentials,pwn-request   # any comma list (default: all four)
           fail-on: never                      # findings (default) | never
           sponsor-note: true                  # one quiet line at the end of the job summary
 ```
@@ -57,7 +57,7 @@ Start from the [quick start](#quick-start-github-action) above. To show the sugg
 |---|---|---|
 | `mode` | `check` | `check` reports findings as annotations. `diff` also shows the suggested patch in the job summary. `fix` is rejected with an error: the action never changes your files. |
 | `path` | `.github/workflows` | Repo root, a workflows directory, or one workflow file |
-| `checks` | `pin,injection,credentials` | Which checks to run |
+| `checks` | `pin,injection,credentials,pwn-request` | Which checks to run. Workflows that already set `checks:` explicitly (for example `pin,injection,credentials`) keep exactly that set; only the default gained `pwn-request`. |
 | `fail-on` | `findings` | `findings` fails the step when there are findings. `never` only reports (annotations become warnings). |
 | `sponsor-note` | `true` | Adds one quiet sponsor line at the end of the job summary. It never appears in annotations or CLI output and never affects the result. |
 
@@ -100,7 +100,7 @@ pipx run --spec git+https://github.com/fitzyracing1/workflow-autofix@v0.1.0 work
 | `check` | Report findings. Exit 1 on findings. Offline: never calls the network. `--json`, `--github` (annotations), `--warn-only`. |
 | `diff` | Print the safe fixes as a unified diff. Writes nothing. Findings it won't fix are listed on stderr with the reason. |
 | `fix` | Write those fixes to local files. Review with `git diff`. |
-| `--checks` | Comma list of `pin`, `injection`, `credentials` (default: all) |
+| `--checks` | Comma list of `pin`, `injection`, `credentials`, `pwn-request` (default: all). `pwn-request` is report-only. |
 | `--offline` / `--sha-map FILE` | Don't call the GitHub API; optionally resolve tags from a JSON map `{"owner/repo@tag": "<sha>"}` |
 
 The CLI and hooks never commit, push or open pull requests. SHA lookups use `gh api` when `gh` is installed (your login, better rate limits) and fall back to unauthenticated HTTPS.
@@ -142,8 +142,44 @@ A tag like `@v4` can be moved to different code at any time. Pinning to the full
 ```
 
 - Flags attacker-controllable fields: issue, PR and discussion titles and bodies, comment and review bodies, `github.head_ref`, PR head ref/label, commit messages and author names/emails, `workflow_run` branch and commit fields, wiki page names. Safe values like `github.sha` or `pull_request.number` are ignored.
-- Inside double quotes it writes `${VAR}`; unquoted it writes `"${VAR}"`. It adds to an existing step `env:` (reusing a variable that already holds the same expression) and picks names that don't clash with anything in the file.
-- **Reported, not rewritten:** single quotes, heredocs, backticks, `$(( ))`, expressions with functions or operators (`toJSON(...)`, `a || b`), a quoted one-line `run:`, non-bash shells (`pwsh`, `python`, `cmd`), Windows runners, and `runs-on` expressions that could be Windows.
+- It adds to an existing step `env:` (reusing a variable that already holds the same expression) and picks names that don't clash with anything in the file (never `GITHUB_*`, which is reserved).
+- The reference it writes is quoted correctly for where the expression sat, and behaves the same as before for ordinary values:
+
+| Where the expression is | Before | After |
+|---|---|---|
+| unquoted | `echo ${{ github.head_ref }}` | `echo "${HEAD_REF}"` |
+| inside `"..."` | `echo "ref: ${{ github.head_ref }}"` | `echo "ref: ${HEAD_REF}"` |
+| inside `'...'` | `git push origin HEAD:'${{ github.head_ref }}'` | `git push origin HEAD:"${HEAD_REF}"` |
+| inside `'...'` with other text | `echo 'ref: ${{ github.head_ref }} (new)'` | `echo 'ref: '"${HEAD_REF}"' (new)'` (close the quotes, insert a double-quoted reference, reopen) |
+| unquoted heredoc (`<<EOF`, `<<-EOF`) | `${{ github.head_ref }}` on a body line | `${HEAD_REF}` |
+| `a \|\| b` fallback chain of context values | `"${{ github.head_ref \|\| github.ref_name }}"` | `"${HEAD_REF}"` with `HEAD_REF: ${{ github.head_ref \|\| github.ref_name }}` |
+
+- **Reported, not rewritten:** quoted heredocs (`<<'EOF'`, `<<"EOF"`, `<<\EOF`, where `$VAR` would not expand, so a safe rewrite needs a hand edit), expressions inside backticks, `$(( ))`, `$'...'`, a command substitution inside a heredoc, right after a backslash, or as the whole `run:` value, heredocs the tool can't parse (no terminator), expressions with functions or operators (`toJSON(...)`, `a || 'default'`), a folded (`>`) block scalar, a quoted one-line `run:`, non-bash shells (`pwsh`, `python`, `cmd`), Windows runners, and `runs-on` expressions that could be Windows.
+- A bare unquoted expression becomes a quoted one, so the shell no longer word-splits or globs the value. For values that contain spaces that is the point of the fix, but it is a behaviour change you should glance at in `diff`.
+
+### `pwn-request`: running a pull request's code in a privileged workflow (report only)
+
+`pull_request_target` (and `workflow_run`, or `issue_comment` / `pull_request_review*`) workflows run with the base repository's secrets and a token that can write, even when the pull request comes from a fork. If such a workflow also checks out the PR author's code and runs it, any outside contributor can read those secrets and push with that token.
+
+```yaml
+# flagged
+on: pull_request_target
+jobs:
+  format:
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}   # the fork's code ...
+      - run: npm ci && npm run format                      # ... runs with secrets/write token
+```
+
+- Looks for `actions/checkout` whose `ref:` or `repository:` selects PR-controlled code (`github.event.pull_request.head.{sha,ref,repo.*}`, `merge_commit_sha`, `github.head_ref`, `refs/pull/N/{head,merge}`, `github.event.workflow_run.head_{sha,branch,repository}`), and `run:` scripts that do the same with `gh pr checkout` or `git fetch|checkout|merge ... pull/N/head`.
+- Reports it when the job then runs something (a later `run:` step, a local `./` action) **or** holds secrets (`secrets.*` other than `GITHUB_TOKEN`, `secrets: inherit`) **or** has an explicit write permission. A checkout whose files are only read, with no secrets and a read-only token, is not reported.
+- Not reported: plain `pull_request` workflows (forks get no secrets there), checkouts of the base (`base.sha`, `github.sha`), and jobs filtered to same-repo PRs (`if: github.event.pull_request.head.repo.full_name == github.repository`, or `workflow_run.event == 'push'`). A job using an `environment:` or a label gate is still reported with a note to check the gate.
+- A `workflow_run` workflow is only reported when the workflow it follows (`workflows:`) can be started by a pull request. The tool reads the other files in the same directory to find out; if it can't tell, it reports.
+- Gates and acknowledgements it notices are listed in the message (`[notes: ...]`), but the finding stays: `author_association` / actor / permission checks in an `if:`, label gates (`types: [labeled]`, `contains(...labels...)`), a job `environment:`, and `allow-unsafe-pr-checkout: true` (which means the risk was acknowledged). Check that each gate really can't be bypassed.
+- **No automatic fix.** Safe designs are a design change: check out the base and treat the PR as data, or split into an unprivileged `pull_request` workflow plus a `workflow_run` workflow that only uses its artifacts as data. See GitHub's [Keeping your GitHub Actions and workflows secure: preventing pwn requests](https://securitylab.github.com/resources/github-actions-preventing-pwn-requests/).
+- Opt out with `checks: pin,injection,credentials` (action) or `--checks pin,injection,credentials` (CLI).
 
 ### `credentials`: `actions/checkout` leaving the token in `.git/config`
 
@@ -169,7 +205,7 @@ By default checkout writes the job's token into `.git/config`, where every later
 
 ## Works alongside harden-permissions and zizmor
 
-workflow-autofix is a sibling of [harden-permissions](https://github.com/fitzyracing1/harden-permissions), which adds least-privilege `permissions:` blocks; run both for full coverage. It also sits happily next to [zizmor](https://github.com/zizmorcore/zizmor) and CodeQL: those audit more rules, and workflow-autofix writes the fix for the three problems people hit most.
+workflow-autofix is a sibling of [harden-permissions](https://github.com/fitzyracing1/harden-permissions), which adds least-privilege `permissions:` blocks; run both for full coverage. It also sits happily next to [zizmor](https://github.com/zizmorcore/zizmor) and CodeQL: those audit more rules, and workflow-autofix writes the fix for the problems people hit most.
 
 ## Sponsor
 
