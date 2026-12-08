@@ -2,7 +2,7 @@ name: workflow-autofix
 description: "Find unpinned actions, script injection and persisted checkout credentials in workflows, with the exact fix. Reports only; never changes your CI."
 author: Joshua Almeida
 branding:
-  icon: tool
+  icon: check-circle
   color: green
 
 inputs:
