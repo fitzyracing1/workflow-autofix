@@ -195,7 +195,8 @@ By default checkout writes the job's token into `.git/config`, where every later
 ```
 
 - Adds the key to an existing `with:` block (keeping its comments) or creates one.
-- **Reported, not rewritten:** jobs where a later step pushes, commits, fetches or otherwise uses git credentials (`git push`, `git commit`, `git fetch`, auto-commit actions, `peter-evans/create-pull-request`, `changesets/action`, semantic-release, gh-pages deploys, local `./` actions it can't see into). Set `persist-credentials: true` explicitly if the job needs it; an explicit value is respected and never reported.
+- **Skipped (not flagged, not changed):** jobs where a later step publishes through git with the persisted token, because turning credentials off would break the release. Detected: `git push`, `git subtree push`, `semantic-release` (and steps named so, or `release`/`publish` scripts), `release-it`, `standard-version`, `lerna publish`, `mike deploy --push`, `mkdocs gh-deploy`, `gh-pages` deploy scripts, and the actions `helm/chart-releaser-action`, `stefanzweifel/git-auto-commit-action`, `EndBug/add-and-commit`, `peaceiris/actions-gh-pages`, `JamesIves/github-pages-deploy-action`, `cycjimmy/semantic-release-action`, `ad-m/github-push-action`, `changesets/action`, `peter-evans/create-pull-request`.
+- **Reported, not rewritten:** jobs with softer git use that may or may not need the token (`git commit`, `git fetch`, `git pull`, `git submodule`, `npm version`, local `./` actions it can't see into). Set `persist-credentials: true` explicitly if the job needs it; an explicit value is respected and never reported.
 
 ## How fixes stay safe
 

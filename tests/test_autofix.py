@@ -245,12 +245,76 @@ class Injection(unittest.TestCase):
 
 
 class Credentials(unittest.TestCase):
-    def test_push_jobs_reported_only(self):
-        text = read(os.path.join(FX, "report-only", "credentials-push.yml"))
+    def test_push_jobs_left_alone(self):
+        text = read(os.path.join(FX, "push-jobs-ok", "credentials-push.yml"))
         fs, new = fix(text, ("credentials",))
         self.assertEqual(new, text)
-        self.assertEqual(len(fs), 2)
-        self.assertTrue(all("not fixed" in f.message for f in fs))
+        self.assertEqual(fs, [])
+
+    CO = "      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5\n"
+
+    def job(self, *steps):
+        return "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n" + self.CO + "".join(steps)
+
+    PUSH_STEPS = {
+        "git push": "      - run: |\n          git add -A\n          git commit -m x\n          git push origin HEAD\n",
+        "git push with flags": "      - run: git -c user.name=a push --force-with-lease\n",
+        "git subtree push": "      - run: git subtree push --prefix dist origin gh-pages\n",
+        "semantic-release": "      - run: npx semantic-release\n",
+        "semantic-release step name": "      - name: Semantic Release\n        run: node ../action_repo/scripts/release/index.js\n",
+        "release script": "      - run: node scripts/release.js\n",
+        "npm run release": "      - run: npm run release\n",
+        "gh-pages package": "      - run: npx gh-pages -d dist\n",
+        "mike deploy": "      - run: mike deploy --push --update-aliases 1.0 latest\n",
+        "mkdocs gh-deploy": "      - run: mkdocs gh-deploy --force\n",
+        "chart-releaser": "      - uses: helm/chart-releaser-action@a917fd15b20e8b64b94d9158ad54cd6345335584 # v1.6.0\n",
+        "git-auto-commit": "      - uses: stefanzweifel/git-auto-commit-action@778341af668090896ca464160c2def5d1d1a3eb0 # v6\n",
+        "add-and-commit": "      - uses: EndBug/add-and-commit@a94899bca583c204427a224a7af87c02f9b325d5 # v9\n",
+        "actions-gh-pages": "      - uses: peaceiris/actions-gh-pages@4f9cc6602d3f66b9c108549d475ec49e8ef4d45e # v4\n",
+        "github-pages-deploy": "      - uses: JamesIves/github-pages-deploy-action@6c2d9db40f9296374acc17b90404b6e8864128c8 # v4\n",
+        "semantic-release-action": "      - uses: cycjimmy/semantic-release-action@0a51e81a6baff2acad3ee88f4121c589c73d0f0e # v4\n",
+        "github-push-action": "      - uses: ad-m/github-push-action@77c5b412c50b723d2a4fbc6d71fb5723bcd439aa # v0.8.0\n",
+        "changesets": "      - uses: changesets/action@e9cc34b540dd3ad1b030c57fd97269e8f6ad905a # v1\n",
+        "create-pull-request": "      - uses: peter-evans/create-pull-request@271a8d0340265f705b14b6d32b9829c1cb33d45e # v7\n",
+    }
+
+    def test_each_push_pattern_keeps_checkout_credentials(self):
+        for name, step in self.PUSH_STEPS.items():
+            with self.subTest(name):
+                text = self.job("      - run: npm ci\n", step)
+                fs, new = fix(text, ("credentials",))
+                self.assertEqual(fs, [], name)
+                self.assertEqual(new, text, name)
+
+    def test_job_that_does_not_push_is_still_fixed(self):
+        for step in ("      - run: npm test\n", "      - run: git log -1 && git diff --stat\n",
+                     "      - run: echo \"release notes\" > notes.txt\n  # git push\n",
+                     "      - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4\n"):
+            with self.subTest(step):
+                text = self.job(step)
+                fs, new = fix(text, ("credentials",))
+                self.assertEqual(len(fs), 1)
+                self.assertTrue(fs[0].fixable)
+                self.assertIn("persist-credentials: false", new)
+
+    def test_push_in_other_job_does_not_protect_this_one(self):
+        text = (self.job("      - run: npm test\n") +
+                "  rel:\n    runs-on: ubuntu-latest\n    steps:\n      - run: git push\n")
+        fs, new = fix(text, ("credentials",))
+        self.assertEqual([f.job for f in fs], ["a"])
+        self.assertIn("persist-credentials: false", new)
+
+    def test_push_before_checkout_does_not_count(self):
+        text = ("on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: git push\n" + self.CO)
+        fs, _ = fix(text, ("credentials",))
+        self.assertEqual(len(fs), 1)
+
+    def test_soft_git_use_still_reported_not_fixed(self):
+        text = self.job("      - run: git submodule update --init\n")
+        fs, new = fix(text, ("credentials",))
+        self.assertEqual(new, text)
+        self.assertEqual(len(fs), 1)
+        self.assertIn("not fixed", fs[0].message)
 
     def test_explicit_true_is_respected(self):
         text = read(os.path.join(FX, "credentials", "before", "build.yml"))

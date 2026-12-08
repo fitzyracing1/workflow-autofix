@@ -11,7 +11,10 @@ Checks (select with --checks, default all):
                "..." -> ${VAR}, inside '...' -> '..'"${VAR}"'..', inside an unquoted heredoc
                -> ${VAR}. Backticks, $(( )), $'..' and quoted heredocs (<<'EOF') are reported only.
   credentials  `actions/checkout` without `persist-credentials: false`.
-               Fix: add it, unless a later step in the job pushes or commits (reported only).
+               Fix: add it. Jobs whose later steps publish through git (`git push`, semantic-release,
+               gh-pages deploys, chart-releaser, auto-commit actions, ...) need the persisted token,
+               so their checkout is not flagged; other git use (`git fetch`, submodules, local
+               actions) is reported but not rewritten.
   pwn-request  `pull_request_target` / `workflow_run` / comment-triggered workflows that check
                out the PR author's code (`ref: ${{ github.event.pull_request.head.sha }}`,
                `refs/pull/N/merge`, `workflow_run.head_sha`, ...) and then run it or hold
@@ -886,13 +889,51 @@ def check_injection(wf: Workflow, path: str):
 
 # --------------------------------------------------------------------------- credentials
 
+# Steps that publish through git using the credentials `actions/checkout` persists. Turning
+# persist-credentials off in such a job breaks the release, so the checkout is neither flagged
+# nor fixed.
+GIT_PUSH_RE = re.compile(
+    r"\bgit\s+(?:-c\s+\S+\s+|-\S+\s+)*(?:push|subtree\s+push)\b"
+    r"|\bsemantic-release\b|\brelease-it\b|\bstandard-version\b|\blerna\s+(?:publish|version)\b"
+    r"|\bmike\s+deploy\b[^\n]*--push\b|\bmkdocs\s+gh-deploy\b"
+    r"|(?:\bnpx|\byarn|\bpnpm|\bbunx)\s+(?:--\S+\s+)*gh-pages\b|\bgh-pages\s+-"
+    r"|\bcr\s+(?:upload|index)\b[^\n]*--push\b"
+    r"|\bmvn\b[^\n]*\brelease:(?:prepare|perform)\b|\bcargo[- ]release\b", re.I)
+GIT_PUSH_ACTIONS = (
+    "helm/chart-releaser-action", "stefanzweifel/git-auto-commit-action", "EndBug/add-and-commit",
+    "peaceiris/actions-gh-pages", "JamesIves/github-pages-deploy-action", "cycjimmy/semantic-release-action",
+    "ad-m/github-push-action", "changesets/action", "peter-evans/create-pull-request",
+    "planetscale/ghcommit-action", "actions-js/push", "github-actions-x/commit", "dmnemec/copy_file_to_another_repo_action")
+GIT_PUSH_USES_RE = re.compile(r"^(?:" + "|".join(re.escape(a) for a in GIT_PUSH_ACTIONS) + r")(?:/[^@\s]*)?@", re.I)
+# a script whose name says it releases: `node scripts/release.js`, `npm run release`, `yarn publish:git`
+RELEASE_SCRIPT_RE = re.compile(
+    r"^\s*(?:(?:node|bash|sh|python3?|ts-node|tsx)\s+|\./|(?:npm|yarn|pnpm|bun)\s+(?:run\s+)?)"
+    r"\S*\b(?:semantic-release|release|publish)\b\S*", re.I | re.M)
+# softer signals: the job reads or writes through git, but may not need the token; reported, never rewritten
 PUSHES_RE = re.compile(
-    r"\bgit\s+(push|commit|tag\b[^\n]*&&[^\n]*push|fetch|pull|remote|submodule|ls-remote)\b"
-    r"|stefanzweifel/git-auto-commit-action|EndBug/add-and-commit|planetscale/ghcommit-action"
-    r"|peter-evans/create-pull-request|ad-m/github-push-action|JamesIves/github-pages-deploy-action"
-    r"|peaceiris/actions-gh-pages|changesets/action|semantic-release|release-it|lerna\s+(publish|version)"
-    r"|standard-version|npm\s+version|mvn[^\n]*release:|cargo[- ]release|gh-pages\b|git-auto-commit"
-    r"|uses:\s*['\"]?\./", re.I)
+    r"\bgit\s+(commit|tag\b[^\n]*&&[^\n]*push|fetch|pull|remote|submodule|ls-remote)\b"
+    r"|git-auto-commit|npm\s+version|uses:\s*['\"]?\./", re.I)
+
+
+def _step_text(wf: Workflow, step: Step) -> str:
+    return "".join(l for l in wf.lines[step.start:step.end] if not l.lstrip().startswith("#"))
+
+
+def pushes_with_git(wf: Workflow, steps: list[Step]) -> str | None:
+    """What in `steps` publishes through git (using the persisted checkout token), if anything."""
+    for s in steps:
+        if GIT_PUSH_USES_RE.match(s.uses):
+            return s.uses.split("@")[0]
+        run = s.keys.get("run")
+        if run:
+            text = key_block_text(wf, run)
+            m = GIT_PUSH_RE.search(text) or RELEASE_SCRIPT_RE.search(text)
+            if m:
+                return m.group(0).strip()
+        name = s.keys.get("name")
+        if name and re.search(r"semantic[- ]release", unquote(name.value), re.I):
+            return "semantic-release"
+    return None
 
 
 def check_credentials(wf: Workflow, path: str):
@@ -910,6 +951,8 @@ def check_credentials(wf: Workflow, path: str):
             if w and w.value:
                 if "persist-credentials" in w.value:
                     continue
+            if pushes_with_git(wf, job.steps[step.index + 1:]):
+                continue  # the job publishes through git: it needs the persisted credentials
             f = Finding(path, step.keys["uses"].line + 1, "credentials", "persisted-credentials",
                         "actions/checkout leaves the token in .git/config; add `persist-credentials: false`",
                         job.name)
