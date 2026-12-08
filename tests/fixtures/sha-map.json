@@ -1,0 +1,7 @@
+{
+  "actions/checkout@v4": "11bd71901bbe5b1630ceea73d27597364c9af683",
+  "actions/setup-node@v4": "49933ea5288caeca8642d1e84afbd3f7d6820020",
+  "github/codeql-action@v3": "df409f7d9260372bd5f19e5b04e83cb3c43714ae",
+  "octo-org/shared@v1": "1111111111111111111111111111111111111111",
+  "octo-org/some-action@main": ""
+}
