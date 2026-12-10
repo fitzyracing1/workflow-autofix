@@ -1,0 +1,42 @@
+# same-repo checkouts, a required (no default) ref input, a tag, and an empty default are all fine
+name: Build
+on:
+  workflow_call:
+    inputs:
+      tools_ref:
+        type: string
+        required: true
+      ref:
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v5
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/checkout@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v5
+        with:
+          repository: ${{ github.repository }}
+          ref: main
+          path: other
+          persist-credentials: false
+      - uses: actions/checkout@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v5
+        with:
+          repository: example-org/tools
+          ref: ${{ inputs.tools_ref }}
+          path: tools
+          persist-credentials: false
+      - uses: actions/checkout@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v5
+        with:
+          repository: example-org/tools
+          ref: v1.2.3
+          path: tools-tag
+          persist-credentials: false
+      - run: make -C tools build

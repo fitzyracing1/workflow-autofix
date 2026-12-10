@@ -19,6 +19,11 @@ Checks (select with --checks, default all):
                out the PR author's code (`ref: ${{ github.event.pull_request.head.sha }}`,
                `refs/pull/N/merge`, `workflow_run.head_sha`, ...) and then run it or hold
                secrets / a write token. Report only: there is no safe automatic fix.
+  floating-ref code that is NOT pinned even though the workflow calling it is: a job that checks
+               out another repository (or any ref) at a branch such as `master`/`main`, or at an
+               input whose default is one, and runs it with secrets / OIDC / write permissions in
+               scope; `uses:` of an action or reusable workflow at a branch; `workflow_call`
+               `ref`-style inputs defaulting to a branch. Report only: pin to a full commit SHA.
 
 Modes
   check  report findings (exit 1 if any). Never touches the network or files.
@@ -45,8 +50,8 @@ from dataclasses import dataclass, field
 
 __version__ = "0.1.0"
 
-ALL_CHECKS = ("pin", "injection", "credentials", "pwn-request")
-REPORT_ONLY_CHECKS = ("pwn-request",)  # never rewritten
+ALL_CHECKS = ("pin", "injection", "credentials", "pwn-request", "floating-ref")
+REPORT_ONLY_CHECKS = ("pwn-request", "floating-ref")  # never rewritten
 
 # --------------------------------------------------------------------------- findings
 
@@ -1196,6 +1201,209 @@ def check_pwn_request(wf: Workflow, path: str, siblings: dict[str, list[str]] | 
     return findings
 
 
+# --------------------------------------------------------------------------- floating-ref
+#
+# Pinning a workflow (or action) to a commit SHA only pins its YAML. If that workflow then checks
+# out *other* code at a branch (`ref: master`, or `ref: ${{ inputs.action_ref }}` whose default is
+# `master`) and runs it with publish secrets in scope, whoever controls that branch controls the
+# release. This check reports those mutable-code trust edges. Report only.
+
+VERSION_REF_RE = re.compile(r"^(?:refs/tags/)?v?\d[\w.+-]*$")
+WILDCARD_REF_RE = re.compile(r"(?:^|[.\-_/])x$|\*", re.I)
+REF_INPUT_RE = re.compile(r"(?:^|[_-])(?:ref|branch|rev|revision|commit|sha)(?:$|[_-])|[a-z](?:Ref|Branch|Revision)$", re.I)
+CHECKOUT_USES_RE = re.compile(r"^[\w.-]+/[\w.-]*checkout[\w.-]*(?:/[^@\s]*)?@", re.I)
+STRING_LITERAL_RE = re.compile(r"'([^']*)'")
+INPUT_REF_RE = re.compile(r"(?<![\w.])inputs\.([A-Za-z_][\w-]*)")
+
+
+def is_mutable_ref(ref: str) -> bool:
+    """True for a branch-like ref: not a full commit SHA and not a version tag."""
+    ref = ref.strip()
+    if not ref or "${{" in ref or SHA_RE.match(ref) or re.match(r"^[0-9a-f]{40,64}$", ref):
+        return False
+    if ref.startswith("refs/pull/"):
+        return False  # untrusted PR refs belong to the pwn-request check
+    if VERSION_REF_RE.match(ref) and not WILDCARD_REF_RE.search(ref):
+        return False
+    return True
+
+
+def workflow_call_inputs(wf: Workflow) -> dict[str, Key]:
+    """{input name: its key} for `on: workflow_call: inputs:`."""
+    on = wf.top.get("on")
+    if not on or on.value:
+        return {}
+    wc = sub_keys(wf, on).get("workflow_call")
+    if not wc:
+        return {}
+    inp = sub_keys(wf, wc).get("inputs")
+    return sub_keys(wf, inp) if inp else {}
+
+
+def input_default(wf: Workflow, k: Key) -> tuple[str | None, int | None]:
+    d = sub_keys(wf, k).get("default")
+    if not d or not d.value:
+        return None, None
+    return unquote(d.value), d.line
+
+
+def resolve_ref(wf: Workflow, value: str, inputs: dict[str, Key]) -> tuple[str, str | None] | None:
+    """(mutable branch the ref can resolve to, workflow_call input it came from) or None."""
+    v = unquote(strip_comment(value).strip())
+    if "${{" not in v:
+        return (v, None) if is_mutable_ref(v) else None
+    m = re.fullmatch(r"\$\{\{(.*?)\}\}", v, re.S)
+    if not m:
+        return None
+    expr = m.group(1)
+    for lit in STRING_LITERAL_RE.findall(expr):  # `inputs.x || 'master'`
+        if is_mutable_ref(lit):
+            return lit, None
+    for name in INPUT_REF_RE.findall(expr):
+        if name in inputs:
+            default, _ = input_default(wf, inputs[name])
+            if default is not None and is_mutable_ref(default):
+                return default, name
+    return None
+
+
+def job_privileges(wf: Workflow, job: Job, top_env_text: str) -> list[str]:
+    """What an attacker running code in this job could take."""
+    text = "".join(wf.lines[job.start:job.end]) + top_env_text
+    out = []
+    secrets = sorted(set(re.findall(r"secrets\.(?!GITHUB_TOKEN\b)(\w+)", text)))
+    if secrets:
+        out.append("secrets (" + ", ".join(secrets[:3]) + (", ..." if len(secrets) > 3 else "") + ")")
+    elif re.search(r"secrets:\s*inherit", text):
+        out.append("secrets (inherit)")
+    _, writes = _perms(wf, job)
+    if writes:
+        out.append("permissions (" + ", ".join(w + ": write" for w in writes[:4]) + (", ..." if len(writes) > 4 else "") + ")")
+    return out
+
+
+INTERPRETER_RE = re.compile(
+    r"\b(?:node|nodejs|bash|sh|zsh|python3?|ruby|perl|php|npm|npx|pnpm|yarn|bun|deno|make|cmake|cargo|go|mvn|"
+    r"gradle|java|dotnet|source|cd|pushd|pip3?|uv|poetry|pytest|tox)\b")
+
+
+def runs_path(script: str, base: str) -> bool:
+    """A run: script that executes something under the directory `base` (not one that only reads a file there)."""
+    here = re.compile(r"(?<![\w.-])" + re.escape(base) + r"(?![\w-])")
+    for line in script.splitlines():
+        m = here.search(line)
+        if not m:
+            continue
+        if INTERPRETER_RE.search(line) or re.match(r"^\s*(?:[\w.-]+=\S*\s+)*(?:\./|\.\./|/)?[\w./-]*" + re.escape(base) + r"/", line):
+            return True
+    return False
+
+
+def executes_checkout(wf: Workflow, job: Job, step: Step, path: str | None) -> Step | None:
+    """First later step that runs something from the checked-out code."""
+    base = os.path.basename(os.path.normpath(path)) if path and path not in (".", "./") else None
+    for s in job.steps[step.index + 1:]:
+        run = s.keys.get("run")
+        script = "".join(wf.lines[run.line:run.end]) if run else ""
+        if base:
+            wd = s.keys.get("working-directory")
+            if (run and runs_path(script, base)) or (run and wd and base in wd.value.split("/")) \
+                    or (s.uses.startswith("./") and base in s.uses.split("/")):
+                return s
+        elif (run and BUILD_RE.search(script)) or s.uses.startswith("./"):
+            return s
+    return None
+
+
+def check_floating_ref(wf: Workflow, path: str) -> list[Finding]:
+    findings: list[Finding] = []
+    inputs = workflow_call_inputs(wf)
+    top_env = wf.top.get("env")
+    top_env_text = key_block_text(wf, top_env) if top_env else ""
+    used_by_cross_repo: set[str] = set()
+
+    for job in wf.jobs:
+        priv = job_privileges(wf, job, top_env_text)
+        for step in job.steps:
+            if not CHECKOUT_USES_RE.match(step.uses):
+                continue
+            wk = step.keys.get("with")
+            w = sub_keys(wf, wk) if wk else {}
+            repo = unquote(strip_comment(w["repository"].value)) if "repository" in w else ""
+            if (not repo or "github.repository" in repo or "github.event" in repo
+                    or repo.lower() == os.environ.get("GITHUB_REPOSITORY", "").lower()):
+                continue  # the workflow's own repo (or PR code: pwn-request); not a second trust root
+            ref_k = w.get("ref")
+            if ref_k:
+                got = resolve_ref(wf, ref_k.value, inputs)
+            else:
+                got = ("the default branch", None)  # no ref: the other repo's default branch
+            if not got:
+                continue
+            branch, inp = got
+            ref_text = unquote(strip_comment(ref_k.value)) if ref_k else ""
+            ck_path = unquote(strip_comment(w["path"].value)) if "path" in w else None
+            ran = executes_checkout(wf, job, step, ck_path)
+            if not priv:
+                continue  # nothing privileged in reach (a plain unprivileged job): not this check's concern
+            if inp:
+                used_by_cross_repo.add(inp)
+                src = f"`{ref_text}`, whose default is `{branch}`, a branch that can move"
+            elif ref_k:
+                src = f"`ref: {ref_text}`, a branch that can move"
+            else:
+                src = "no `ref:`, so its default branch, which can move"
+            sev = "high" if ran else "medium"
+            what = []
+            if ran:
+                what.append(f"then runs code from it (step at line {ran.start + 1})")
+            what.append("the job has " + " and ".join(priv))
+            msg = (f"{sev}: checks out another repository (`{repo}`) at {src}; " + " and ".join(what) +
+                   ". Pinning the workflow that does this to a commit SHA does not pin this code: "
+                   "whoever controls that branch controls what runs. Check it out at a full commit SHA "
+                   "(and bump it deliberately, e.g. with Renovate/Dependabot)")
+            f = Finding(path, (ref_k.line if ref_k else step.start) + 1, "floating-ref",
+                        "floating-checkout-exec" if ran else "floating-checkout", msg, job.name)
+            f.fixable = False
+            findings.append(f)
+
+    # `uses:` of an action / reusable workflow at a branch
+    for job in wf.jobs:
+        priv = job_privileges(wf, job, top_env_text)
+        items = [(job.keys["uses"], "reusable workflow")] if "uses" in job.keys else []
+        items += [(s.keys["uses"], "action") for s in job.steps if "uses" in s.keys]
+        for k, kind in items:
+            ref = unquote(k.value)
+            parts = split_action_ref(ref)
+            if not parts or not is_mutable_ref(parts[2]):
+                continue
+            sev = "high" if priv else "low"
+            where = ("; it runs with " + " and ".join(priv)) if priv else ""
+            msg = (f"{sev}: {kind} `{ref}` is referenced at the branch `{parts[2]}`, which changes without "
+                   f"any change to this file{where}. Reference it at a full commit SHA")
+            f = Finding(path, k.line + 1, "floating-ref", "floating-uses", msg, job.name)
+            f.fixable = False
+            findings.append(f)
+
+    # workflow_call inputs that default to a branch
+    body = "".join(wf.lines[min((j.start for j in wf.jobs), default=len(wf.lines)):])
+    for name, k in inputs.items():
+        default, dline = input_default(wf, k)
+        if default is None or not REF_INPUT_RE.search(name) or not is_mutable_ref(default):
+            continue
+        if not re.search(r"inputs\." + re.escape(name) + r"(?![\w-])", body):
+            continue  # declared but never used
+        sev = "high" if name in used_by_cross_repo else "medium"
+        use = "it selects the code another repository is checked out at, " if name in used_by_cross_repo else ""
+        msg = (f"{sev}: workflow_call input `{name}` defaults to the branch `{default}`; {use}"
+               "callers that pin this workflow to a SHA still get whatever that branch holds. "
+               "Default it to a full commit SHA (or make it required)")
+        f = Finding(path, (dline or k.line) + 1, "floating-ref", "floating-input-default", msg, None)
+        f.fixable = False
+        findings.append(f)
+    return sorted(findings, key=lambda f: f.line)
+
+
 # --------------------------------------------------------------------------- driver
 
 
@@ -1229,6 +1437,8 @@ def analyze(text: str, path: str, checks=ALL_CHECKS, resolver: Resolver | None =
         new = _apply(wf.lines, line_edits, {}, [])
     if "pwn-request" in checks:
         findings += check_pwn_request(parse(text), path, siblings)  # report only: lines refer to the original text
+    if "floating-ref" in checks:
+        findings += check_floating_ref(parse(text), path)  # report only: lines refer to the original text
     if text and not text.endswith("\n") and new.endswith("\n"):
         new = new[:-1]  # parse() adds a final newline; keep the file's original ending
     return findings, new
@@ -1292,13 +1502,13 @@ def parse_checks(value: str) -> tuple[str, ...]:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="workflow-autofix",
-        description="Find and fix unpinned actions, script injection and persisted checkout credentials "
-                    "in GitHub Actions workflows. Edits local files only (fix mode); never pushes or opens PRs.")
+        description="Find and fix unpinned actions, script injection and persisted checkout credentials, "
+                    "and report pwn requests and floating-ref code in GitHub Actions workflows. Edits local files only (fix mode); never pushes or opens PRs.")
     ap.add_argument("mode", choices=["check", "diff", "fix"],
                     help="check: report (exit 1 on findings, offline); diff: print the safe fixes; fix: write them locally")
     ap.add_argument("paths", nargs="*", default=["."], help="repo root(s), workflows dir(s) or workflow file(s)")
     ap.add_argument("--checks", type=parse_checks, default=ALL_CHECKS,
-                    help="comma list of: pin, injection, credentials, pwn-request (default: all)")
+                    help="comma list of: pin, injection, credentials, pwn-request, floating-ref (default: all)")
     ap.add_argument("--json", action="store_true", help="machine-readable findings")
     ap.add_argument("--github", action="store_true", help="emit GitHub annotations (automatic when GITHUB_ACTIONS=true)")
     ap.add_argument("--warn-only", action="store_true", help="check mode: annotate as warnings and exit 0")

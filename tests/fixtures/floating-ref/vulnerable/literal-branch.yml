@@ -1,0 +1,22 @@
+name: Publish
+on:
+  push:
+    tags: ['v*']
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v5
+        with:
+          persist-credentials: false
+      - name: Fetch shared release tooling
+        uses: actions/checkout@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v5
+        with:
+          repository: example-org/release-tools
+          ref: main
+          path: tools
+          persist-credentials: false
+      - run: ./tools/publish.sh
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}

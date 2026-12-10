@@ -1,5 +1,5 @@
 name: workflow-autofix
-description: "Find unpinned actions, script injection, checkout credentials and pwn requests. Reports only; never changes your CI."
+description: "Find unpinned actions, script injection, checkout credentials, pwn requests and floating code refs. Never changes your CI."
 author: Joshua Almeida
 branding:
   icon: check-circle
@@ -15,9 +15,9 @@ inputs:
     required: false
     default: .github/workflows
   checks:
-    description: "Comma list of checks to run: pin, injection, credentials, pwn-request (default: all four; pwn-request is report-only). Set an explicit list to opt out of one."
+    description: "Comma list of checks to run: pin, injection, credentials, pwn-request, floating-ref (default: all five; pwn-request and floating-ref are report-only). Set an explicit list to opt out of one."
     required: false
-    default: pin,injection,credentials,pwn-request
+    default: pin,injection,credentials,pwn-request,floating-ref
   fail-on:
     description: "findings: fail the step when there are findings. never: report only (annotations become warnings)."
     required: false

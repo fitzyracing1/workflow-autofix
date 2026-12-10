@@ -548,6 +548,175 @@ class PwnRequest(unittest.TestCase):
         self.assertIn("pwn-request", wa.ALL_CHECKS)
 
 
+class FloatingRef(unittest.TestCase):
+    """Code checked out / referenced at a branch, then run with secrets in scope."""
+
+    D = os.path.join(FX, "floating-ref")
+
+    def flo(self, text, name="w.yml"):
+        return wa.findings_for(text, name, ("floating-ref",), None)
+
+    def codes(self, name):
+        return [(f.code, f.line) for f in self.flo(read(os.path.join(self.D, "vulnerable", name)), name)]
+
+    def test_registered_report_only_and_in_default(self):
+        self.assertIn("floating-ref", wa.ALL_CHECKS)
+        self.assertIn("floating-ref", wa.REPORT_ONLY_CHECKS)
+        self.assertEqual(wa.parse_checks("all"), wa.ALL_CHECKS)
+        self.assertEqual(wa.parse_checks("floating-ref"), ("floating-ref",))
+
+    def test_reusable_release_workflow_with_floating_action_ref(self):
+        # the cnpm/github-actions npm-release.yml shape: SHA-pinned callers still run `master`
+        fs = self.flo(read(os.path.join(self.D, "vulnerable", "reusable-release.yml")))
+        self.assertEqual([(f.code, f.line) for f in fs],
+                         [("floating-input-default", 15), ("floating-checkout-exec", 32)])
+        self.assertTrue(all(f.check == "floating-ref" and f.fixable is False for f in fs))
+        m = fs[1].message
+        for part in ("high:", "node-modules/github-actions", "inputs.action_ref", "`master`", "line 41",
+                     "secrets (GIT_TOKEN)", "id-token: write", "does not pin this code"):
+            self.assertIn(part, m)
+        self.assertTrue(fs[0].message.startswith("high:"))
+        self.assertIn("selects the code another repository is checked out at", fs[0].message)
+
+    def test_literal_branch_and_default_branch_checkouts(self):
+        self.assertEqual(self.codes("literal-branch.yml"), [("floating-checkout-exec", 17)])
+        self.assertEqual(self.codes("default-branch-no-ref.yml"), [("floating-checkout-exec", 13)])
+        m = self.flo(read(os.path.join(self.D, "vulnerable", "default-branch-no-ref.yml")))[0].message
+        self.assertIn("default branch", m)
+
+    def test_uses_at_a_branch(self):
+        fs = self.flo(read(os.path.join(self.D, "vulnerable", "uses-branch.yml")))
+        self.assertEqual([(f.code, f.line, f.message.split(":")[0]) for f in fs],
+                         [("floating-uses", 8, "high"), ("floating-uses", 14, "low")])
+        self.assertIn("reusable workflow", fs[0].message)
+        self.assertIn("action `example-org/lint-action@main`", fs[1].message)
+
+    def test_safe_fixtures_are_clean_under_every_check_for_this_one(self):
+        d = os.path.join(self.D, "safe")
+        for name in sorted(os.listdir(d)):
+            with self.subTest(name=name):
+                self.assertEqual(self.flo(read(os.path.join(d, name)), name), [])
+
+    def test_pinning_the_ref_clears_the_finding(self):
+        bad = read(os.path.join(self.D, "vulnerable", "reusable-release.yml"))
+        sha = "0123456789abcdef0123456789abcdef01234567"
+        self.assertEqual(self.flo(bad.replace("default: master", f"default: {sha}")), [])
+
+    def test_never_rewritten(self):
+        for name in os.listdir(os.path.join(self.D, "vulnerable")):
+            text = read(os.path.join(self.D, "vulnerable", name))
+            self.assertEqual(wa.analyze(text, name, ("floating-ref",), resolver())[1], text)
+
+    WF = ("name: t\non: push\n%sjobs:\n  a:\n    runs-on: ubuntu-latest\n%s    steps:\n"
+          "      - uses: actions/checkout@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v5\n"
+          "        with:\n          repository: o/tools\n          ref: %s\n          path: tools\n"
+          "%s")
+
+    def wf(self, ref, tail="      - run: echo hi\n", perms="", job_extra="    permissions:\n      contents: write\n"):
+        return self.WF % (perms, job_extra, ref, tail)
+
+    def test_checkout_without_exec_is_medium(self):
+        fs = self.flo(self.wf("main"))
+        self.assertEqual([(f.code, f.message.split(":")[0]) for f in fs], [("floating-checkout", "medium")])
+        self.assertNotIn("runs code", fs[0].message)
+
+    def test_exec_detection(self):
+        for tail in ("      - run: ./tools/build.sh\n", "      - run: node tools/x.js\n",
+                     "      - run: npm ci\n        working-directory: tools\n",
+                     "      - uses: ./tools/action\n",
+                     "      - run: |\n          cd tools\n          make\n"):
+            with self.subTest(tail=tail):
+                self.assertEqual([f.code for f in self.flo(self.wf("main", tail))], ["floating-checkout-exec"])
+        for tail in ("      - run: wc -l tools/README.md\n", "      - run: echo done\n"):
+            with self.subTest(tail=tail):
+                self.assertEqual([f.code for f in self.flo(self.wf("main", tail))], ["floating-checkout"])
+
+    def test_requires_privilege(self):
+        # nothing privileged in reach: not reported
+        self.assertEqual(self.flo(self.wf("main", "      - run: ./tools/x.sh\n", job_extra="")), [])
+        self.assertEqual(self.flo(self.wf("main", "      - run: ./tools/x.sh\n",
+                                         job_extra="    permissions:\n      contents: read\n")), [])
+        for extra in ("    permissions:\n      id-token: write\n", "    permissions: write-all\n",
+                      "    env:\n      T: ${{ secrets.NPM_TOKEN }}\n"):
+            with self.subTest(extra=extra):
+                self.assertEqual([f.code for f in self.flo(self.wf("main", "      - run: ./tools/x.sh\n", job_extra=extra))],
+                                 ["floating-checkout-exec"])
+        # GITHUB_TOKEN alone is not a "secret" and a workflow-level write permission counts
+        self.assertEqual(self.flo(self.wf("main", "      - run: ./tools/x.sh\n",
+                                         job_extra="    env:\n      T: ${{ secrets.GITHUB_TOKEN }}\n")), [])
+        self.assertEqual(len(self.flo(self.wf("main", "      - run: ./tools/x.sh\n", perms="permissions:\n  contents: write\n",
+                                             job_extra=""))), 1)
+
+    def test_ref_spellings(self):
+        sha = "0123456789abcdef0123456789abcdef01234567"
+        for ref in ("main", "master", "develop", "release/1.x", "refs/heads/main", "latest", "1.x", "'main'",
+                    "${{ inputs.r || 'master' }}"):
+            with self.subTest(ref=ref):
+                self.assertEqual(len(self.flo(self.wf(ref))), 1)
+        for ref in (sha, "v1.2.3", "v4", "refs/tags/v1.2.3", "1.2.3", "${{ inputs.r }}", "${{ github.sha }}",
+                    f"${{{{ inputs.r || '{sha}' }}}}", "${{ github.event.pull_request.head.sha }}", "refs/pull/1/merge"):
+            with self.subTest(ref=ref):
+                self.assertEqual(self.flo(self.wf(ref)), [])
+
+    def test_own_repository_is_not_a_second_trust_root(self):
+        own = self.wf("main").replace("repository: o/tools", "repository: ${{ github.repository }}")
+        self.assertEqual(self.flo(own), [])
+        no_repo = self.wf("main").replace("          repository: o/tools\n", "")
+        self.assertEqual(self.flo(no_repo), [])
+        old = os.environ.get("GITHUB_REPOSITORY")
+        os.environ["GITHUB_REPOSITORY"] = "O/Tools"
+        try:
+            self.assertEqual(self.flo(self.wf("main")), [])
+        finally:
+            if old is None:
+                del os.environ["GITHUB_REPOSITORY"]
+            else:
+                os.environ["GITHUB_REPOSITORY"] = old
+
+    def test_uses_refs(self):
+        def uses(ref, extra=""):
+            return f"name: t\non: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n{extra}    steps:\n      - uses: o/r@{ref}\n"
+        for ref in ("master", "main", "develop", "release/x", "latest", "1.x"):
+            with self.subTest(ref=ref):
+                self.assertEqual([f.code for f in self.flo(uses(ref))], ["floating-uses"])
+        for ref in ("v4", "v1.2.3", "1.2.3", "0123456789abcdef0123456789abcdef01234567"):
+            with self.subTest(ref=ref):
+                self.assertEqual(self.flo(uses(ref)), [])
+        priv = self.flo(uses("main", "    permissions:\n      contents: write\n"))
+        self.assertTrue(priv[0].message.startswith("high:"))
+        self.assertIn("contents: write", priv[0].message)
+        local = "name: t\non: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: ./local\n      - uses: docker://alpine:edge\n"
+        self.assertEqual(self.flo(local), [])
+
+    def test_input_defaults(self):
+        def wf(name, default, use=True):
+            body = f"      - run: echo ${{{{ inputs.{name} }}}}\n" if use else "      - run: echo hi\n"
+            return (f"name: t\non:\n  workflow_call:\n    inputs:\n      {name}:\n        type: string\n"
+                    f"        default: {default}\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n{body}")
+        for name in ("ref", "action_ref", "branch", "tools-ref", "actionRef", "toolsBranch", "sha"):
+            with self.subTest(name=name):
+                fs = self.flo(wf(name, "main"))
+                self.assertEqual([(f.code, f.line) for f in fs], [("floating-input-default", 7)])
+                self.assertTrue(fs[0].message.startswith("medium:"))
+        self.assertEqual(self.flo(wf("ref", "''")), [])
+        self.assertEqual(self.flo(wf("ref", "v1.2.3")), [])
+        self.assertEqual(self.flo(wf("ref", "main", use=False)), [])  # never used
+        self.assertEqual(self.flo(wf("node_version", "lts/*")), [])  # not a ref-style name
+        self.assertEqual(self.flo(wf("preference", "main")), [])
+
+    def test_cli_and_action_default(self):
+        bad = os.path.join(self.D, "vulnerable", "reusable-release.yml")
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "src", "workflow_autofix", "__init__.py"), "check", bad,
+                            "--json"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual({f["check"] for f in json.loads(r.stdout)}, {"floating-ref"})
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "src", "workflow_autofix", "__init__.py"), "check", bad,
+                            "--checks", "pin,injection,credentials,pwn-request"], capture_output=True, text=True)
+        self.assertNotIn("floating-ref", r.stdout)
+        self.assertIn("floating-ref", read(os.path.join(ROOT, "action.yml")))
+        self.assertIn("floating-ref", read(os.path.join(ROOT, "action-run.sh")))
+
+
 class Cli(unittest.TestCase):
     def run_cli(self, *args, cwd=None):
         return subprocess.run([sys.executable, os.path.join(ROOT, "src", "workflow_autofix", "__init__.py"), *args],

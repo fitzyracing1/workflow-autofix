@@ -1,6 +1,6 @@
 # workflow-autofix
 
-**Finds *and* fixes common GitHub Actions security problems: unpinned actions, script injection, and checkout credentials left on disk. Also flags "pwn request" workflows that run a pull request's code with secrets.** Use it as a **GitHub Action**, a **pre-commit hook**, or a **CLI**. Standard library only, no dependencies.
+**Finds *and* fixes common GitHub Actions security problems: unpinned actions, script injection, and checkout credentials left on disk. Also flags "pwn request" workflows that run a pull request's code with secrets, and workflows that run unpinned (branch) code with secrets in scope.** Use it as a **GitHub Action**, a **pre-commit hook**, or a **CLI**. Standard library only, no dependencies.
 
 **Used by:** [cnpm/cnpmcore](https://github.com/cnpm/cnpmcore) ([cnpm/cnpmcore#1227](https://github.com/cnpm/cnpmcore/pull/1227), merged Dec 8, 2026)
 
@@ -48,7 +48,7 @@ Start from the [quick start](#quick-start-github-action) above. To show the sugg
         with:
           mode: diff                          # check (default) | diff
           path: .github/workflows
-          checks: pin,injection,credentials,pwn-request   # any comma list (default: all four)
+          checks: pin,injection,credentials,pwn-request,floating-ref   # any comma list (default: all five)
           fail-on: never                      # findings (default) | never
           sponsor-note: true                  # one quiet line at the end of the job summary
 ```
@@ -57,7 +57,7 @@ Start from the [quick start](#quick-start-github-action) above. To show the sugg
 |---|---|---|
 | `mode` | `check` | `check` reports findings as annotations. `diff` also shows the suggested patch in the job summary. `fix` is rejected with an error: the action never changes your files. |
 | `path` | `.github/workflows` | Repo root, a workflows directory, or one workflow file |
-| `checks` | `pin,injection,credentials,pwn-request` | Which checks to run. Workflows that already set `checks:` explicitly (for example `pin,injection,credentials`) keep exactly that set; only the default gained `pwn-request`. |
+| `checks` | `pin,injection,credentials,pwn-request,floating-ref` | Which checks to run. Workflows that already set `checks:` explicitly (for example `pin,injection,credentials`) keep exactly that set; only the default gained `pwn-request` and `floating-ref`. |
 | `fail-on` | `findings` | `findings` fails the step when there are findings. `never` only reports (annotations become warnings). |
 | `sponsor-note` | `true` | Adds one quiet sponsor line at the end of the job summary. It never appears in annotations or CLI output and never affects the result. |
 
@@ -100,7 +100,7 @@ pipx run --spec git+https://github.com/fitzyracing1/workflow-autofix@v0.1.0 work
 | `check` | Report findings. Exit 1 on findings. Offline: never calls the network. `--json`, `--github` (annotations), `--warn-only`. |
 | `diff` | Print the safe fixes as a unified diff. Writes nothing. Findings it won't fix are listed on stderr with the reason. |
 | `fix` | Write those fixes to local files. Review with `git diff`. |
-| `--checks` | Comma list of `pin`, `injection`, `credentials`, `pwn-request` (default: all). `pwn-request` is report-only. |
+| `--checks` | Comma list of `pin`, `injection`, `credentials`, `pwn-request`, `floating-ref` (default: all). `pwn-request` and `floating-ref` are report-only. |
 | `--offline` / `--sha-map FILE` | Don't call the GitHub API; optionally resolve tags from a JSON map `{"owner/repo@tag": "<sha>"}` |
 
 The CLI and hooks never commit, push or open pull requests. SHA lookups use `gh api` when `gh` is installed (your login, better rate limits) and fall back to unauthenticated HTTPS.
@@ -180,6 +180,45 @@ jobs:
 - Gates and acknowledgements it notices are listed in the message (`[notes: ...]`), but the finding stays: `author_association` / actor / permission checks in an `if:`, label gates (`types: [labeled]`, `contains(...labels...)`), a job `environment:`, and `allow-unsafe-pr-checkout: true` (which means the risk was acknowledged). Check that each gate really can't be bypassed.
 - **No automatic fix.** Safe designs are a design change: check out the base and treat the PR as data, or split into an unprivileged `pull_request` workflow plus a `workflow_run` workflow that only uses its artifacts as data. See GitHub's [Keeping your GitHub Actions and workflows secure: preventing pwn requests](https://securitylab.github.com/resources/github-actions-preventing-pwn-requests/).
 - Opt out with `checks: pin,injection,credentials` (action) or `--checks pin,injection,credentials` (CLI).
+
+### `floating-ref`: code that is not pinned even though the workflow is (report only)
+
+Pinning a workflow (or a reusable workflow call) to a commit SHA pins its YAML, not the code it goes on to run. If that workflow checks out *other* code at a branch and runs it with publish secrets, OIDC or write permissions in scope, whoever controls that branch controls your release, and the SHA pin gave a false sense of safety.
+
+```yaml
+# flagged: callers pin THIS file to a SHA, but action_ref defaults to a branch
+on:
+  workflow_call:
+    inputs:
+      action_ref:
+        type: string
+        default: master                        # floating-input-default
+jobs:
+  release:
+    permissions: { contents: write, id-token: write }
+    steps:
+      - uses: actions/checkout@<sha> # v5
+        with:
+          repository: node-modules/github-actions   # another repository ...
+          path: action_repo
+          ref: ${{ inputs.action_ref }}              # ... at a branch (floating-checkout-exec)
+      - run: node action_repo/scripts/release.js     # ... then run with the token and OIDC
+# safe: default: <full commit SHA>, or make the input required and have callers pass a SHA
+```
+
+What it reports (each finding has a `high` / `medium` / `low` label at the start of its message):
+
+| Code | What | Severity |
+|---|---|---|
+| `floating-checkout-exec` | an `actions/checkout` (or another `*checkout*` action) of **another repository** (`repository:` set and not `github.repository`) at a branch (`ref: main`, an input or `a \|\| 'master'` fallback that resolves to one, or no `ref:` = that repo's default branch), and a later step **runs** code from it (`run:` using the checkout's `path:` with an interpreter or as a command, a `working-directory:` inside it, or a local `./` action), in a job that has secrets (`secrets.*` other than `GITHUB_TOKEN`, `secrets: inherit`) or write permissions (including `id-token: write`) | high |
+| `floating-checkout` | same, but nothing from the checkout is run by a later step | medium |
+| `floating-uses` | `uses:` of an action or reusable workflow at a **branch** (`@master`, `@main`, `@develop`, `@release/x`, `@latest`, ...). Version tags (`@v4`, `@1.2.3`) are left to the `pin` check; this adds the privilege context (also reported by `pin`) | high if the job has secrets / write permissions, otherwise low |
+| `floating-input-default` | a `workflow_call` input whose name looks like a ref (`ref`, `branch`, `rev`, `commit`, `sha`, `action_ref`, `toolsRef`, ...) and that is used in the file, with a default that is a branch | high if it feeds a flagged checkout above, otherwise medium |
+
+- A "branch" here is any ref that is not a full commit SHA and not a version tag (`v1`, `1.2.3`, `refs/tags/v1.2.3`). Wildcard versions like `1.x` count as branches.
+- Not reported: checkouts of the workflow's own repository (`repository:` absent, `${{ github.repository }}`, or equal to `GITHUB_REPOSITORY` when set), checkouts in jobs with no secrets and no write permission, `ref` inputs with no default or an empty default, defaults that are SHAs, local (`./`) and `docker://` references.
+- **No automatic fix:** the right SHA depends on what you reviewed. Resolve it yourself (`git ls-remote <repo> <branch>`) and let Renovate or Dependabot bump it.
+- Opt out with `checks: pin,injection,credentials,pwn-request` (action) or `--checks pin,injection,credentials,pwn-request` (CLI).
 
 ### `credentials`: `actions/checkout` leaving the token in `.git/config`
 
