@@ -1,0 +1,45 @@
+# the same reusable release workflow, with the release scripts pinned to a commit
+name: NPM Release
+
+on:
+  workflow_call:
+    secrets:
+      GIT_TOKEN:
+        required: true
+    inputs:
+      action_ref:
+        type: string
+        description: 'Commit SHA of node-modules/github-actions to run'
+        default: 0123456789abcdef0123456789abcdef01234567
+      install:
+        type: string
+        default: npm ci
+
+jobs:
+  Release:
+    permissions:
+      contents: write
+      id-token: write # OIDC
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: main_repo
+    steps:
+      - name: Checkout action repository
+        uses: actions/checkout@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v5
+        with:
+          repository: node-modules/github-actions
+          path: action_repo
+          ref: ${{ inputs.action_ref }}
+          persist-credentials: false
+
+      - name: Checkout project repository
+        uses: actions/checkout@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v5
+        with:
+          path: main_repo
+          token: ${{ secrets.GIT_TOKEN }}
+
+      - name: Semantic Release
+        run: node ../action_repo/scripts/npm-release/index.js
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

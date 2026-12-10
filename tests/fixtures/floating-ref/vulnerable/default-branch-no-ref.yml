@@ -1,0 +1,18 @@
+# no `ref:` at all on a checkout of another repo = that repo's default branch
+name: Deploy
+on: workflow_dispatch
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v5
+        with:
+          repository: example-org/infra-scripts
+          path: infra
+          persist-credentials: false
+      - run: python3 infra/deploy.py

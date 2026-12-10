@@ -1,0 +1,22 @@
+name: Publish
+on:
+  push:
+    tags: ['v*']
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v5
+        with:
+          repository: example-org/release-tools
+          ref: 0123456789abcdef0123456789abcdef01234567 # v2.3.0
+          path: tools
+          persist-credentials: false
+      - run: ./tools/publish.sh
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - uses: example-org/shared-workflows/.github/workflows/x.yml@0123456789abcdef0123456789abcdef01234567 # main

@@ -1,0 +1,14 @@
+name: Release
+on:
+  push:
+    branches: [main]
+
+jobs:
+  call-release:
+    uses: example-org/shared-workflows/.github/workflows/release.yml@master
+    secrets: inherit
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: example-org/lint-action@main

@@ -1,0 +1,48 @@
+# minimal version of a real reusable release workflow (cnpm/github-actions npm-release.yml):
+# callers pin THIS file to a SHA, but the release script is checked out at `master` and run
+# with a publish token, OIDC and write permissions in scope.
+name: NPM Release
+
+on:
+  workflow_call:
+    secrets:
+      GIT_TOKEN:
+        required: true
+    inputs:
+      action_ref:
+        type: string
+        description: 'Branch name for node-modules/github-actions, for test purpose'
+        default: master
+
+jobs:
+  Release:
+    permissions:
+      contents: write
+      id-token: write # OIDC
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: main_repo
+    steps:
+      - name: Checkout action repository
+        uses: actions/checkout@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v5
+        with:
+          repository: node-modules/github-actions
+          path: action_repo
+          ref: ${{ inputs.action_ref }}
+          persist-credentials: false
+
+      - name: Checkout project repository
+        uses: actions/checkout@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v5
+        with:
+          path: main_repo
+          token: ${{ secrets.GIT_TOKEN }}
+
+      - name: Install release script
+        run: npm i --omit=dev
+        working-directory: action_repo/scripts/npm-release
+
+      - name: Semantic Release
+        run: node ../action_repo/scripts/npm-release/index.js
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
