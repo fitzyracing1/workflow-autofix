@@ -22,6 +22,46 @@ inputs:
     description: "findings: fail the step when there are findings. never: report only (annotations become warnings)."
     required: false
     default: findings
+  scan-branches:
+    description: "Also scan .github/workflows on other branches (needs actions/checkout with fetch-depth: 0). Comma list of: release, protected, recent[:DAYS], all, or globs such as release/*,v*.x; '!glob' excludes. 'true' = release. Empty (default) = off. Report only; findings that were fixed on the default branch but are still live on another branch are flagged."
+    required: false
+    default: ''
+  scan-history:
+    description: "Walk past commits that touched .github/workflows and report secrets that were ever committed (never printed: type, short hash and last 4 characters only; rotate them) and past pwn-request / injection windows. Needs fetch-depth: 0. Report only; true/false."
+    required: false
+    default: 'false'
+  history-since:
+    description: "scan-history: only commits since this date (e.g. 2025-01-01)."
+    required: false
+    default: ''
+  history-max-commits:
+    description: "scan-history: examine at most this many commits that touched the workflows (default 1000)."
+    required: false
+    default: ''
+  fail-on-history:
+    description: "true: history findings fail the step too. Default false: history findings never fail the check."
+    required: false
+    default: 'false'
+  scan-org:
+    description: "Also scan every repo of these organizations or users (comma list) through the GitHub API, read only. Archived repos and forks are skipped; repos with no push for min-pushed-days are skipped unless include-inactive. Combines with scan-branches and scan-history. Use token for private repos / a higher rate limit."
+    required: false
+    default: ''
+  scan-repos-file:
+    description: "Also scan the repos listed in this file (OWNER/REPO or a github.com URL per line, # comments), through the GitHub API, read only."
+    required: false
+    default: ''
+  include-inactive:
+    description: "scan-org / scan-repos-file: also scan repos with no push for min-pushed-days (their findings are marked as inactive). true/false."
+    required: false
+    default: 'false'
+  min-pushed-days:
+    description: "scan-org / scan-repos-file: a repo with no push for this many days is inactive (default 365)."
+    required: false
+    default: ''
+  token:
+    description: "Token for GitHub API reads (tag resolution in diff mode, branch API fallback, scan-org). Read-only use; the default only sees this repo and public repos."
+    required: false
+    default: ${{ github.token }}
   sponsor-note:
     description: "Add one quiet sponsor line at the end of the job summary (true/false). Never affects annotations, CLI output, or the result."
     required: false
@@ -34,6 +74,9 @@ outputs:
   fixable:
     description: "Number of findings with an automatic fix (diff mode only; 0 in check mode, which never resolves SHAs)."
     value: ${{ steps.autofix.outputs.fixable }}
+  history-findings:
+    description: "Number of history findings (report only; scan-history)."
+    value: ${{ steps.autofix.outputs.history-findings }}
   result:
     description: pass (no findings) or findings.
     value: ${{ steps.autofix.outputs.result }}
@@ -50,6 +93,16 @@ runs:
         WA_PATH: ${{ inputs.path }}
         WA_CHECKS: ${{ inputs.checks }}
         WA_FAIL_ON: ${{ inputs.fail-on }}
-        # Read-only use: diff mode resolves tags to commit SHAs through the GitHub API.
-        GH_TOKEN: ${{ github.token }}
+        WA_SCAN_BRANCHES: ${{ inputs.scan-branches }}
+        WA_SCAN_HISTORY: ${{ inputs.scan-history }}
+        WA_HISTORY_SINCE: ${{ inputs.history-since }}
+        WA_HISTORY_MAX_COMMITS: ${{ inputs.history-max-commits }}
+        WA_FAIL_ON_HISTORY: ${{ inputs.fail-on-history }}
+        WA_SCAN_ORG: ${{ inputs.scan-org }}
+        WA_SCAN_REPOS_FILE: ${{ inputs.scan-repos-file }}
+        WA_INCLUDE_INACTIVE: ${{ inputs.include-inactive }}
+        WA_MIN_PUSHED_DAYS: ${{ inputs.min-pushed-days }}
+        # Read-only use: diff mode resolves tags to commit SHAs, and the branch / multi-repo scans read
+        # other branches and repos, through the GitHub API.
+        GH_TOKEN: ${{ inputs.token }}
       run: bash "${{ github.action_path }}/action-run.sh"

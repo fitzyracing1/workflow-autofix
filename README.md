@@ -1,6 +1,6 @@
 # workflow-autofix
 
-**Finds *and* fixes common GitHub Actions security problems: unpinned actions, script injection, and checkout credentials left on disk. Also flags "pwn request" workflows that run a pull request's code with secrets, and workflows that run unpinned (branch) code with secrets in scope.** Use it as a **GitHub Action**, a **pre-commit hook**, or a **CLI**. Standard library only, no dependencies.
+**Finds *and* fixes common GitHub Actions security problems (and can look further back at old branches, history and whole orgs): unpinned actions, script injection, and checkout credentials left on disk. Also flags "pwn request" workflows that run a pull request's code with secrets, and workflows that run unpinned (branch) code with secrets in scope.** Use it as a **GitHub Action**, a **pre-commit hook**, or a **CLI**. Standard library only, no dependencies.
 
 **Used by:** [cnpm/cnpmcore](https://github.com/cnpm/cnpmcore) ([cnpm/cnpmcore#1227](https://github.com/cnpm/cnpmcore/pull/1227), merged Dec 8, 2026)
 
@@ -97,13 +97,113 @@ pipx run --spec git+https://github.com/fitzyracing1/workflow-autofix@v0.1.0 work
 
 | Command | What it does |
 |---|---|
-| `check` | Report findings. Exit 1 on findings. Offline: never calls the network. `--json`, `--github` (annotations), `--warn-only`. |
+| `check` | Report findings. Exit 1 on findings. Offline by default: never calls the network (only the API fallback of `--branches` and `--org` / `--repos-file` do). `--json`, `--github` (annotations), `--warn-only`. |
 | `diff` | Print the safe fixes as a unified diff. Writes nothing. Findings it won't fix are listed on stderr with the reason. |
 | `fix` | Write those fixes to local files. Review with `git diff`. |
 | `--checks` | Comma list of `pin`, `injection`, `credentials`, `pwn-request`, `floating-ref` (default: all). `pwn-request` and `floating-ref` are report-only. |
+| `--branches` / `--branch-glob`, `--history`, `--org` / `--repos-file` | Look further back: other branches, past commits, whole orgs. See [Looking further back](#looking-further-back-branches-history-and-whole-orgs). All read-only. |
 | `--offline` / `--sha-map FILE` | Don't call the GitHub API; optionally resolve tags from a JSON map `{"owner/repo@tag": "<sha>"}` |
 
 The CLI and hooks never commit, push or open pull requests. SHA lookups use `gh api` when `gh` is installed (your login, better rate limits) and fall back to unauthenticated HTTPS.
+
+## Looking further back: branches, history and whole orgs
+
+Three opt-in scans look beyond the current checkout. All of them are **read-only and report-only**: nothing is rewritten, no other branch is touched, and no secret value is ever printed.
+
+### Branch scan: old release branches keep their old holes
+
+A workflow can be fixed on the default branch and still be live on `release/1.x`. The branch scan reads `.github/workflows` on other branches and reports each finding **with its branch**. Findings that are **fixed on the default branch but still present on another branch** are flagged (including workflows that were deleted from the default branch).
+
+Which copy of a workflow runs depends on the trigger, and the flag says so:
+
+- `push`, `pull_request` and `pull_request_target` (and the review events) use the workflow file of the branch they run on, or **of the branch the PR targets**. An old release branch is still exposed when people push to it or open PRs against it.
+- `workflow_run`, `issue_comment`, `schedule` and the other default-branch-only events only ever run the **default branch's** copy. A copy on another branch is reported as dormant until it is merged or backported into the default branch, which is exactly how an old hole comes back.
+
+```sh
+workflow-autofix check --branches                              # release branches (default selector)
+workflow-autofix check --branch-glob 'release/*,v*.x,hotfix/*' # your own globs (implies --branches)
+workflow-autofix check --branch-glob 'release,protected,recent:30,!release/old-*'
+```
+
+| Selector | Matches |
+|---|---|
+| `release` | `release`, `release/*`, `releases/*`, `release-*`, `v1.x` / `v12` / `1.x` / `1.4` style version branches, `maint/*`, `maintenance/*`, `lts` / `lts/*`, `stable` / `stable/*`, `hotfix/*`, `support/*` (default) |
+| `protected` | branches with branch protection (needs the GitHub API) |
+| `recent[:DAYS]` | branches whose tip commit is at most DAYS old (default 90) |
+| `all` | every branch except the default |
+| any glob | for example `deploy/*`; `!glob` excludes |
+
+- Branch data comes from **local git refs** (remote-tracking refs first), and the **GitHub API** is only a fallback: when the checkout shows no other branches (single-branch or shallow clone), or for `protected`. `--repo OWNER/REPO` names the repository (default: `origin` or `GITHUB_REPOSITORY`); `--offline` never uses the API. The default branch comes from `origin/HEAD`, the event payload, `main` / `master` or `--default-branch`.
+- **In CI use `fetch-depth: 0` on `actions/checkout`**, otherwise the other branches are not in the checkout (the scan then falls back to the API, or tells you so).
+- `--max-branches N` (default 50) keeps the most recently updated matches. The checked-out branch and the default branch are skipped (the normal scan covers them). Branches with identical workflows are read once but reported for each branch.
+- Branch findings are never auto-fixed (`diff` / `fix` list them as not fixed). Fix them on that branch, or backport the fix. They count like normal findings: `check` exits 1 and the action fails (unless `fail-on: never`). In annotations they carry no file/line, because the file is not in the checkout.
+
+### History scan: what was ever committed
+
+```sh
+workflow-autofix check --history                      # last 1000 commits that touched .github/workflows
+workflow-autofix check --history --since 2025-01-01   # or --max-commits 200
+workflow-autofix check --history --history-all-refs   # secrets on every branch and tag, not just HEAD
+```
+
+It walks past commits that touched `.github/workflows` and reports:
+
+- **Secrets that were ever committed**: GitHub tokens (`ghp_` `gho_` `ghu_` `ghs_` `ghr_`, fine-grained `github_pat_`), AWS access key IDs and secret keys, private keys (PEM, including multi-line), Slack tokens and webhooks, Stripe live keys, npm / PyPI / SendGrid / Docker Hub tokens, Google API keys, passwords in URLs, plus a medium-confidence generic `token / secret / password / api_key: <random value>` rule. Every match must pass an **entropy check** and a placeholder filter (`example`, `xxxx`, `changeme`, expressions like `${{ secrets.X }}`, all-same characters; hex digests such as commit SHAs are ignored) to keep false positives down.
+- **Past windows** in which a **pwn-request** or **injection** pattern existed, with the opening and closing commit and date, how long it lasted, and whether it is still present (renamed files are followed; the history is HEAD's first-parent line, and a window that began before the scanned range says so).
+
+**Secret values are never printed or stored in a finding.** You get the type, a redacted fingerprint (a short SHA-256 prefix plus the last 4 characters, for example `sha256:3fa9c1d2...wXy4`; private keys show the hash only), the file, the commit and the date, whether it is still in the current tree, and the advice to **revoke / rotate it**: deleting a line does not remove it from history.
+
+History findings are **report-only**: no autofix, they appear as `history-secret` / `history-pattern` findings (JSON `"history": true`), they are always annotated as warnings, and they **never fail the check by default**. Opt in with `--fail-on-history` (action: `fail-on-history: true`). Use `fetch-depth: 0` in CI; a shallow clone is detected and reported. `--max-commits` defaults to 1000 (a notice says when it was reached).
+
+### Multi-repo scan: orgs, users and repo lists (older and less active repos)
+
+```sh
+workflow-autofix check --org my-org                              # every repo of an org or user
+workflow-autofix check --org my-org --include-inactive           # also the stale ones, marked
+workflow-autofix check --repos-file repos.txt --min-pushed-days 180
+workflow-autofix check --org my-org --branches --history         # combine all three scans
+```
+
+`--org OWNER` (an organization, else a user; repeatable) and `--repos-file FILE` (one `OWNER/REPO` or `https://github.com/OWNER/REPO` per line, `#` comments) list repositories through the GitHub API and read each repo's workflows **without cloning anything**. Set `GH_TOKEN` (or use `gh auth login`) for private repos and a usable rate limit; when GitHub refuses a request the scan stops and says so.
+
+| Flag | What it does |
+|---|---|
+| (default) | Scans repos pushed to within `--min-pushed-days` (default 365). **Archived and disabled repos are always skipped** (they cannot take a fix), as are forks and empty repos. |
+| `--include-inactive` | Also scans repos with no push for `--min-pushed-days`. Their findings are **marked** `[inactive repo: last push YYYY-MM-DD]` and `repo_inactive: true` in JSON. |
+| `--min-pushed-days N` | The inactivity threshold. |
+| `--include-forks` | Also scans forks. |
+| `--max-repos N` | At most N repos, most recently pushed first (default 100). |
+
+It combines with `--branches` (each repo's other branches, through the API) and `--history` (each repo's last 30 commits that touched the workflows, or `--max-commits` / `--since`; secrets and pattern windows are read from the commit patches and the file contents at each commit). Findings carry their repo (`[owner/repo]`, `[owner/repo@branch]`, JSON `"repo"`). The summary lists how many repos were scanned and skipped. Multi-repo mode only reports: `diff` / `fix` with `--org` is rejected, and it scans the current directory only if you also pass a path.
+
+### In the GitHub Action
+
+```yaml
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0                 # needed to see other branches and the history
+          persist-credentials: false
+      - uses: fitzyracing1/workflow-autofix@v0.1.0   # use the release that has these inputs
+        with:
+          scan-branches: release         # or: release,protected,recent:60 ; empty = off
+          scan-history: true             # report-only unless fail-on-history: true
+          history-since: 2025-01-01
+          # scan-org: my-org             # multi-repo scan through the API (token: for private repos)
+          # include-inactive: true
+          # min-pushed-days: 365
+```
+
+| Input | Default | What it does |
+|---|---|---|
+| `scan-branches` | (off) | Branch selector (see above); `true` means `release` |
+| `scan-history` | `false` | Run the history scan |
+| `history-since` / `history-max-commits` | | Limit the history walk |
+| `fail-on-history` | `false` | History findings also fail the step |
+| `scan-org` / `scan-repos-file` | | Multi-repo scan (comma list of owners / a repos file); check mode only |
+| `include-inactive` / `min-pushed-days` | `false` / `365` | Multi-repo activity filter |
+| `token` | `${{ github.token }}` | Token for the API reads (branch fallback, `scan-org`, tag resolution) |
+
+The new output `history-findings` counts history findings; `findings` and `result` cover everything else (including branch and multi-repo findings), so a repo with only history findings still passes. The job summary gets a separate **History** section.
 
 ## What each check finds and fixes
 
