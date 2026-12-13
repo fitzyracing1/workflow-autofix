@@ -30,6 +30,21 @@ Modes
   diff   print a unified diff of the fixes that are safe to apply. Writes nothing.
   fix    write those fixes to local files. Local only: never runs git, pushes or opens PRs.
 
+Looking further back (all opt-in, read-only, report-only; never rewritten):
+  --branches / --branch-glob SELECTOR
+               also scan .github/workflows on other branches that can still run workflows (release/*,
+               v*.x, maintenance, protected, recent, or your own globs), reporting each finding with its
+               branch and flagging holes that are fixed on the default branch but still live elsewhere.
+               Local git refs first, the GitHub API as a fallback (use fetch-depth: 0 in CI).
+  --history [--since DATE] [--max-commits N]
+               walk past commits that touched .github/workflows: secrets that were ever committed (type +
+               redacted fingerprint only, never the value; rotate them) and past windows in which a
+               pwn-request / injection pattern existed. Never fails the check unless --fail-on-history.
+  --org OWNER / --repos-file FILE
+               scan many repos through the GitHub API without cloning: archived repos are skipped, repos
+               with no push for --min-pushed-days are skipped unless --include-inactive (then marked).
+               Combines with --branches and --history.
+
 Every fix is conservative: when the tool can't be sure a rewrite keeps the workflow's
 behaviour, it reports the finding and leaves the text alone. Edits are text-based, so
 comments, quoting and key order are preserved. Standard library only.
@@ -38,17 +53,22 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
+from collections import Counter
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
-__version__ = "0.1.0"
+__version__ = "0.3.0"
 
 ALL_CHECKS = ("pin", "injection", "credentials", "pwn-request", "floating-ref")
 REPORT_ONLY_CHECKS = ("pwn-request", "floating-ref")  # never rewritten
@@ -65,10 +85,36 @@ class Finding:
     message: str
     job: str | None = None
     fixable: bool | None = None  # None = not evaluated (check mode never resolves SHAs)
+    repo: str | None = None      # multi-repo scan: the OWNER/REPO the file belongs to
+    branch: str | None = None    # branch scan: the (non-default) branch the file was read from
+    history: bool = False        # history scan: report-only, never fails the check by default
+    info: dict | None = None     # extra machine-readable fields of repo / branch / history findings
 
     def as_dict(self) -> dict:
-        return {"file": self.file, "line": self.line, "check": self.check, "code": self.code,
-                "message": self.message, "job": self.job, "fixable": self.fixable}
+        d = {"file": self.file, "line": self.line, "check": self.check, "code": self.code,
+             "message": self.message, "job": self.job, "fixable": self.fixable}
+        if self.repo:
+            d["repo"] = self.repo
+        if self.branch:
+            d["branch"] = self.branch
+        if self.history:
+            d["history"] = True
+        if self.info:
+            d.update({k: v for k, v in self.info.items() if k not in d})
+        return d
+
+    def location(self) -> str:
+        if self.history:
+            info = self.info or {}
+            c = info.get("commit") or info.get("opened_commit") or info.get("closed_commit")
+            loc = self.file + (f" @ {c[:7]}" if c else "") + (f" (job {self.job})" if self.job else "")
+        else:
+            loc = f"{self.file}:{self.line}" + (f" (job {self.job})" if self.job else "")
+        if self.repo and self.branch:
+            return f"[{self.repo}@{self.branch}] {loc}"
+        if self.repo or self.branch:
+            return f"[{self.repo or self.branch}] {loc}"
+        return loc
 
 
 # --------------------------------------------------------------------------- YAML-ish structure
@@ -346,26 +392,8 @@ class Resolver:
         return res
 
     def _api(self, path: str):
-        """GET https://api.github.com/<path> -> (status, json). gh first, then anonymous."""
-        if shutil.which("gh"):
-            try:
-                p = subprocess.run(["gh", "api", "-H", "Accept: application/vnd.github+json", path],
-                                   capture_output=True, text=True, timeout=30)
-                if p.returncode == 0:
-                    return 200, json.loads(p.stdout or "null")
-                if "Not Found" in (p.stderr or "") or "HTTP 404" in (p.stderr or ""):
-                    return 404, None
-            except (OSError, subprocess.SubprocessError, ValueError):
-                pass
-        req = urllib.request.Request("https://api.github.com/" + path, headers={
-            "Accept": "application/vnd.github+json", "User-Agent": "workflow-autofix"})
-        try:
-            with urllib.request.urlopen(req, timeout=30) as r:
-                return r.status, json.loads(r.read().decode())
-        except urllib.error.HTTPError as e:
-            return e.code, None
-        except (urllib.error.URLError, OSError, ValueError):
-            return 0, None
+        """GET https://api.github.com/<path> -> (status, json). gh first, then anonymous HTTPS."""
+        return github_api(path)
 
     def _resolve_api(self, owner, repo, ref):
         from urllib.parse import quote
@@ -1404,6 +1432,1120 @@ def check_floating_ref(wf: Workflow, path: str) -> list[Finding]:
     return sorted(findings, key=lambda f: f.line)
 
 
+# --------------------------------------------------------------------------- git + GitHub access
+#
+# The branch and history scans are strictly read-only: they only run git commands that read
+# (ls-tree, cat-file, for-each-ref, rev-parse, log) and, as a fallback for branch contents, GET
+# requests to the GitHub API. They never fetch, check out, write refs or files, or open anything.
+
+WORKFLOWS_DIR = ".github/workflows"
+DEFAULT_MAX_BRANCHES = 50
+DEFAULT_MAX_COMMITS = 1000
+
+
+def _git_env() -> dict:
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_OPTIONAL_LOCKS"] = "0"  # read-only: never take index.lock
+    return env
+
+
+def run_git(root: str, *args: str, input_bytes: bytes | None = None, timeout: int = 600) -> tuple[int, bytes]:
+    try:
+        p = subprocess.run(["git", "-c", "core.quotepath=off", "-C", root, *args], input=input_bytes,
+                           capture_output=True, timeout=timeout, env=_git_env())
+    except (OSError, subprocess.SubprocessError):
+        return 127, b""
+    return p.returncode, p.stdout
+
+
+def git_out(root: str, *args: str) -> str | None:
+    rc, out = run_git(root, *args)
+    return out.decode("utf-8", "replace").strip() if rc == 0 else None
+
+
+def git_toplevel(path: str) -> str | None:
+    d = path if os.path.isdir(path) else (os.path.dirname(os.path.abspath(path)) or ".")
+    if not os.path.isdir(d):
+        return None
+    return git_out(d, "rev-parse", "--show-toplevel")
+
+
+def git_cat_blobs(root: str, specs: list[str]) -> list[bytes | None]:
+    """Contents of many objects (<oid> or <rev>:<path>) in one 'git cat-file --batch'. None if missing."""
+    if not specs:
+        return []
+    rc, out = run_git(root, "cat-file", "--batch", input_bytes=("\n".join(specs) + "\n").encode("utf-8"))
+    res: list[bytes | None] = []
+    pos = 0
+    for _ in specs:
+        nl = out.find(b"\n", pos)
+        if nl < 0:
+            res.append(None)
+            continue
+        header = out[pos:nl].decode("utf-8", "replace")
+        pos = nl + 1
+        parts = header.rsplit(" ", 2)
+        if header.endswith(" missing") or len(parts) != 3 or not parts[2].isdigit():
+            res.append(None)
+            continue
+        size = int(parts[2])
+        body = out[pos:pos + size]
+        pos += size + 1
+        res.append(body if parts[1] == "blob" else None)
+    return res
+
+
+def _text(b: bytes | None) -> str:
+    return (b or b"").decode("utf-8", "replace")
+
+
+def is_shallow(root: str) -> bool:
+    return git_out(root, "rev-parse", "--is-shallow-repository") == "true"
+
+
+def github_api(path: str):
+    """GET https://api.github.com/<path> -> (status, json). gh first (uses GH_TOKEN), then plain HTTPS."""
+    if shutil.which("gh"):
+        try:
+            p = subprocess.run(["gh", "api", "-H", "Accept: application/vnd.github+json", path],
+                               capture_output=True, text=True, timeout=30)
+            if p.returncode == 0:
+                return 200, json.loads(p.stdout or "null")
+            if "Not Found" in (p.stderr or "") or "HTTP 404" in (p.stderr or ""):
+                return 404, None
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "workflow-autofix"}
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    req = urllib.request.Request("https://api.github.com/" + path, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status, json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        return e.code, None
+    except (urllib.error.URLError, OSError, ValueError):
+        return 0, None
+
+
+SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+def remote_slug(root: str) -> str | None:
+    url = git_out(root, "remote", "get-url", "origin") or ""
+    m = re.search(r"github\.com[:/]([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", url)
+    return f"{m.group(1)}/{m.group(2)}" if m else None
+
+
+# --------------------------------------------------------------------------- branch scan
+#
+# A workflow can be fixed on the default branch and still be live on a release / maintenance branch.
+# Which copy runs depends on the trigger:
+#   * push, pull_request, pull_request_target (and the review events) use the workflow file of the
+#     branch they run on / that the PR targets, so an old release branch is still exposed when
+#     people push to it or open PRs against it.
+#   * schedule, workflow_run, issue_comment, issues, repository_dispatch, ... only ever run the
+#     default branch's copy; a copy on another branch is dormant until it is merged or backported.
+
+RELEASE_GLOBS = (
+    "release", "release/*", "releases/*", "release-*", "release_*", "rel/*",
+    "v[0-9]", "v[0-9][0-9]", "v[0-9]*.x", "v[0-9]*.[0-9]*", "[0-9]*.x", "[0-9]*.[0-9]*",
+    "maint/*", "maintenance/*", "maintenance-*", "lts", "lts/*", "lts-*",
+    "stable", "stable/*", "stable-*", "hotfix/*", "support/*",
+)
+DEFAULT_BRANCH_ONLY_TRIGGERS = frozenset({
+    "schedule", "workflow_run", "issue_comment", "issues", "discussion", "discussion_comment",
+    "repository_dispatch", "label", "milestone", "watch", "fork", "public", "page_build", "status"})
+
+
+@dataclass
+class BranchSelector:
+    release: bool = False
+    protected: bool = False
+    all: bool = False
+    recent_days: int | None = None
+    globs: list = field(default_factory=list)
+    excludes: list = field(default_factory=list)
+
+    def matches(self, name: str, protected: bool | None, date: int | None, now: float) -> bool:
+        from fnmatch import fnmatchcase
+        if any(fnmatchcase(name, g) for g in self.excludes):
+            return False
+        if self.all:
+            return True
+        if self.release and any(fnmatchcase(name, g) for g in RELEASE_GLOBS):
+            return True
+        if any(fnmatchcase(name, g) for g in self.globs):
+            return True
+        if self.protected and protected:
+            return True
+        if self.recent_days is not None and date and now - date <= self.recent_days * 86400:
+            return True
+        return False
+
+
+def parse_branch_selector(value: str) -> BranchSelector:
+    """'release,protected,recent:30,hotfix/*,!release/old-*' -> BranchSelector.
+
+    release     the usual release / maintenance / LTS names (see RELEASE_GLOBS)
+    protected   branches with branch protection (needs the GitHub API)
+    recent[:N]  branches whose last commit is at most N days old (default 90)
+    all         every branch except the default branch
+    <glob>      a shell-style pattern on the branch name (release/*, v*.x, ...); '!glob' excludes
+    """
+    sel = BranchSelector()
+    tokens = [t for t in re.split(r"[,\s]+", (value or "").strip()) if t]
+    if not tokens:
+        tokens = ["release"]
+    for t in tokens:
+        low = t.lower()
+        if t.startswith("!"):
+            if len(t) == 1:
+                raise ValueError("empty exclusion '!'")
+            sel.excludes.append(t[1:])
+        elif low == "release":
+            sel.release = True
+        elif low == "protected":
+            sel.protected = True
+        elif low == "all":
+            sel.all = True
+        elif low == "recent" or low.startswith("recent:"):
+            days = low.partition(":")[2] or "90"
+            if not days.isdigit() or int(days) < 1:
+                raise ValueError(f"bad recent window '{t}' (use recent or recent:<days>)")
+            sel.recent_days = int(days)
+        else:
+            sel.globs.append(t)
+    return sel
+
+
+@dataclass
+class BranchRef:
+    name: str
+    sha: str | None
+    ref: str | None          # a local git ref that can be read, or None (API only)
+    date: int | None = None  # tip commit time, unix seconds
+    protected: bool | None = None
+    source: str = "git"
+
+
+def local_branches(root: str) -> list[BranchRef]:
+    """Branches as git knows them: remote-tracking refs first (origin before other remotes), then local ones."""
+    rc, out = run_git(root, "for-each-ref", "--format=%(refname)%09%(objectname)%09%(committerdate:raw)",
+                      "refs/remotes", "refs/heads")
+    if rc != 0:
+        return []
+    remotes: dict[str, list[BranchRef]] = {}
+    local: list[BranchRef] = []
+    for ln in out.decode("utf-8", "replace").splitlines():
+        parts = ln.split("\t")
+        if len(parts) != 3:
+            continue
+        refname, sha, raw = parts
+        try:
+            date = int(raw.split()[0])
+        except (ValueError, IndexError):
+            date = None
+        if refname.startswith("refs/heads/"):
+            local.append(BranchRef(refname[len("refs/heads/"):], sha, refname, date))
+        elif refname.startswith("refs/remotes/"):
+            remote, _, name = refname[len("refs/remotes/"):].partition("/")
+            if name and name != "HEAD":
+                remotes.setdefault(remote, []).append(BranchRef(name, sha, refname, date))
+    ordered: list[BranchRef] = []
+    for r in sorted(remotes, key=lambda r: (r != "origin", r)):
+        ordered += remotes[r]
+    seen: dict[str, BranchRef] = {}
+    for b in ordered + local:
+        seen.setdefault(b.name, b)
+    return list(seen.values())
+
+
+def current_branch(root: str) -> str | None:
+    return git_out(root, "symbolic-ref", "-q", "--short", "HEAD")
+
+
+def detect_default_branch(root: str | None, explicit: str | None, names: set) -> str | None:
+    if explicit:
+        return explicit
+    ev = os.environ.get("GITHUB_EVENT_PATH")
+    if ev and os.path.isfile(ev):
+        try:
+            with open(ev, encoding="utf-8") as fh:
+                d = (json.load(fh).get("repository") or {}).get("default_branch")
+            if d:
+                return d
+        except (OSError, ValueError, AttributeError):
+            pass
+    if not root:
+        return None
+    head = git_out(root, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD")
+    if head and head.startswith("origin/"):
+        return head[len("origin/"):]
+    for cand in ("main", "master"):
+        if cand in names:
+            return cand
+    cfg = git_out(root, "config", "--get", "init.defaultBranch")
+    if cfg and cfg in names:
+        return cfg
+    return current_branch(root)
+
+
+class WorkflowSource:
+    """Reads the workflow files of a branch, from local git when it has the ref, else from the GitHub API."""
+
+    def __init__(self, root: str | None, slug: str | None, api, notices: list[str]):
+        self.root, self.slug, self.api, self.notices = root, slug, api, notices
+        self._trees: dict[str, dict] = {}
+        self._blobs: dict[str, str] = {}
+
+    def read(self, b: BranchRef):
+        """-> (tree_id, {path: text}) or None when unreadable."""
+        if b.ref and self.root:
+            return self._from_git(b)
+        if self.slug and self.api:
+            return self._from_api(b)
+        return None
+
+    def _from_git(self, b: BranchRef):
+        tree = git_out(self.root, "rev-parse", "--verify", "-q", f"{b.ref}:{WORKFLOWS_DIR}")
+        if not tree:
+            return "none", {}  # the branch has no workflows directory
+        if tree in self._trees:
+            return tree, self._trees[tree]
+        rc, out = run_git(self.root, "ls-tree", "-r", "-z", b.ref, "--", WORKFLOWS_DIR)
+        ents = []
+        for rec in out.split(b"\0"):
+            if not rec:
+                continue
+            meta, _, path = rec.partition(b"\t")
+            fields = meta.decode("utf-8", "replace").split()
+            p = path.decode("utf-8", "replace")
+            if len(fields) == 3 and fields[1] == "blob" and p.endswith((".yml", ".yaml")) and p.count("/") == 2:
+                ents.append((p, fields[2]))
+        blobs = git_cat_blobs(self.root, [oid for _, oid in ents])
+        files = {p: _text(c) for (p, _), c in zip(ents, blobs) if c is not None}
+        self._trees[tree] = files
+        return tree, files
+
+    def _from_api(self, b: BranchRef):
+        import base64
+        from urllib.parse import quote
+        st, listing = self.api(f"repos/{self.slug}/contents/{WORKFLOWS_DIR}?ref={quote(b.name, safe='')}")
+        if st == 404:
+            return "none", {}
+        if st != 200 or not isinstance(listing, list):
+            self.notices.append(f"could not list the workflows of branch '{b.name}' through the GitHub API (HTTP {st})")
+            return None
+        ents = sorted((e["path"], e.get("sha", "")) for e in listing
+                      if isinstance(e, dict) and e.get("type") == "file" and str(e.get("path", "")).endswith((".yml", ".yaml")))
+        tree = "api:" + ",".join(f"{p}={s}" for p, s in ents)
+        if tree in self._trees:
+            return tree, self._trees[tree]
+        files = {}
+        for p, sha in ents:
+            if sha not in self._blobs:
+                st, blob = self.api(f"repos/{self.slug}/git/blobs/{sha}")
+                if st != 200 or not isinstance(blob, dict) or blob.get("encoding") != "base64":
+                    self.notices.append(f"could not read {p} on branch '{b.name}' through the GitHub API (HTTP {st})")
+                    continue
+                self._blobs[sha] = base64.b64decode(blob.get("content", "")).decode("utf-8", "replace")
+            files[p] = self._blobs[sha]
+        self._trees[tree] = files
+        return tree, files
+
+
+def api_branches(api, slug: str, notices: list[str], only_protected: bool = False, limit: int = 500) -> list[BranchRef]:
+    out: list[BranchRef] = []
+    for page in range(1, 1 + (limit + 99) // 100):
+        st, data = api(f"repos/{slug}/branches?per_page=100&page={page}" + ("&protected=true" if only_protected else ""))
+        if st != 200 or not isinstance(data, list):
+            notices.append(f"could not list branches through the GitHub API (HTTP {st})")
+            break
+        for e in data:
+            if isinstance(e, dict) and e.get("name"):
+                out.append(BranchRef(e["name"], (e.get("commit") or {}).get("sha"), None, None,
+                                     True if only_protected else e.get("protected"), "api"))
+        if len(data) < 100:
+            break
+    return out
+
+
+def _norm_msg(msg: str) -> str:
+    return re.sub(r"\blines? \d+", "line N", msg)
+
+
+def _finding_key(f: Finding) -> tuple:
+    return (f.file, f.check, f.code, f.job)
+
+
+def stale_note(default: str, branch: str, triggers: list[str], file_gone: bool) -> str:
+    live = [t for t in triggers if t not in DEFAULT_BRANCH_ONLY_TRIGGERS]
+    dormant = [t for t in triggers if t in DEFAULT_BRANCH_ONLY_TRIGGERS]
+    s = (f"fixed on {default} but still live on {branch}" if not file_gone else
+         f"this workflow no longer exists on {default} but is still present on {branch}")
+    if live:
+        pr = [t for t in live if t.startswith("pull_request")]
+        s += "; it runs from this branch for " + ", ".join(live)
+        if pr:
+            s += " (" + ", ".join(pr) + " use the workflow file of the branch the PR targets)"
+    elif dormant:
+        s += ("; its triggers (" + ", ".join(dormant) + ") only run the default branch's copy, so this one is dormant "
+              f"until it is merged or backported into {default}")
+    return s
+
+
+def analyse_workflows(files: dict, checks, only_path: str | None = None) -> list[Finding]:
+    """Findings for a {path: text} set of workflow files (siblings give workflow_run its context)."""
+    sib = sibling_triggers(files)
+    out: list[Finding] = []
+    for p in sorted(files):
+        if only_path and p != only_path:
+            continue
+        out += findings_for(files[p], p, checks, None, sib)
+    return out
+
+
+def branch_scan(root: str | None, sel: BranchSelector, checks, *, default_branch: str | None = None,
+                repo: str | None = None, offline: bool = False, api=None, max_branches: int = DEFAULT_MAX_BRANCHES,
+                only_path: str | None = None, now: float | None = None):
+    """Scan the workflow files of non-default branches. -> (findings, notices, summary).
+
+    summary['available'] is False when there was no way to read any branch (not a git repo and no
+    GitHub repo to ask)."""
+    notices: list[str] = []
+    now = now if now is not None else time.time()
+    api = api if api is not None else github_api
+    slug = repo or os.environ.get("GITHUB_REPOSITORY") or (remote_slug(root) if root else None)
+    if slug and not SLUG_RE.match(slug):
+        slug = None
+    can_api = bool(slug) and not offline
+    summary = {"available": True, "default": None, "scanned": [], "stale": 0}
+
+    cands: dict[str, BranchRef] = {}
+    current = None
+    if root:
+        for b in local_branches(root):
+            cands[b.name] = b
+        current = current_branch(root)
+        if is_shallow(root):
+            notices.append("this is a shallow clone, so other branches may be missing: use fetch-depth: 0 on "
+                           "actions/checkout (or git fetch --unshallow --all)")
+    api_listed = False
+    default = detect_default_branch(root, default_branch, set(cands))
+    others = [n for n in cands if n != default and n != current]
+    if can_api and (not others or sel.protected):
+        if not default_branch:
+            st, info = api(f"repos/{slug}")
+            if st == 200 and isinstance(info, dict) and info.get("default_branch"):
+                default = info["default_branch"]
+        listed = api_branches(api, slug, notices, only_protected=sel.protected)
+        api_listed = bool(listed)
+        for b in listed:
+            if b.name in cands:
+                if b.protected:
+                    cands[b.name].protected = True
+            elif b.name != default:
+                cands[b.name] = b
+        if sel.recent_days is not None:  # API branches carry no date: look up the tip commits (bounded)
+            looked = 0
+            for b in cands.values():
+                if b.date is None and b.sha and b.source == "api" and looked < 60:
+                    looked += 1
+                    st, c = api(f"repos/{slug}/commits/{b.sha}")
+                    try:
+                        iso = c["commit"]["committer"]["date"]
+                        b.date = int(datetime.strptime(iso, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
+                    except (TypeError, KeyError, ValueError):
+                        pass
+    elif sel.protected:
+        notices.append("the 'protected' selector needs the GitHub API (no GitHub repo known, or --offline); it was ignored")
+    summary["default"] = default
+    if not cands and not api_listed and not (root and git_out(root, "rev-parse", "--git-dir")):
+        summary["available"] = False
+        notices.append("branch scan: not a git repository and no GitHub repository to ask (use --repo OWNER/REPO)")
+        return [], notices, summary
+    if root and not [n for n in cands if n != default and n != current]:
+        notices.append("branch scan: no other branches are visible in this checkout; use fetch-depth: 0 on "
+                       "actions/checkout (or git fetch --all) so they can be scanned")
+
+    chosen = [b for b in cands.values() if b.name != default and b.name != current
+              and sel.matches(b.name, b.protected, b.date, now)]
+    chosen.sort(key=lambda b: (-(b.date or 0), b.name))
+    if len(chosen) > max_branches:
+        notices.append(f"branch scan: {len(chosen)} branches matched; scanning the {max_branches} most recently "
+                       "updated (raise --max-branches)")
+        chosen = chosen[:max_branches]
+
+    src = WorkflowSource(root, slug if can_api else None, api if can_api else None, notices)
+
+    def analyse(files: dict) -> list[Finding]:
+        return analyse_workflows(files, checks, only_path)
+
+    base_keys: set | None = None
+    base_files: dict = {}
+    if default:
+        bref = cands.get(default)
+        if bref is None and can_api:
+            bref = BranchRef(default, None, None, None, None, "api")
+        got = src.read(bref) if bref else None
+        if got:
+            base_files = got[1]
+            base_keys = {_finding_key(f) for f in analyse(base_files)}
+        else:
+            notices.append(f"branch scan: could not read the default branch '{default}', so 'fixed on default' cannot be judged")
+    else:
+        notices.append("branch scan: the default branch is unknown (use --default-branch), so 'fixed on default' cannot be judged")
+
+    findings: list[Finding] = []
+    cache: dict[str, list[Finding]] = {}
+    texts: dict[str, dict] = {}
+    for b in chosen:
+        got = src.read(b)
+        if got is None:
+            notices.append(f"branch scan: could not read branch '{b.name}'")
+            continue
+        tree, files = got
+        summary["scanned"].append(b.name)
+        if tree not in cache:
+            cache[tree] = analyse(files)
+            texts[tree] = files
+        for base in cache[tree]:
+            f = Finding(base.file, base.line, base.check, base.code, base.message, base.job, False)
+            f.branch = b.name
+            f.info = {"branch": b.name}
+            if base_keys is not None and _finding_key(base) not in base_keys:
+                trig = workflow_triggers(parse(texts[tree][base.file]))
+                gone = base.file not in base_files
+                f.message = f"{base.message} [{stale_note(default, b.name, trig, gone)}]"
+                f.info.update({"fixed_on_default": True, "default_branch": default, "triggers": trig,
+                               "workflow_missing_on_default": gone})
+                summary["stale"] += 1
+            elif base_keys is not None:
+                f.info.update({"fixed_on_default": False, "default_branch": default})
+            findings.append(f)
+    return findings, notices, summary
+
+
+# --------------------------------------------------------------------------- history scan
+#
+# Report-only. (a) secrets that were ever committed under .github/workflows (high-signal formats, with
+# entropy and placeholder checks); (b) past windows in which a pwn-request or injection pattern existed.
+# Secret values are never stored in a finding or printed: only the type, a short SHA-256 fingerprint
+# and the last 4 characters.
+
+PLACEHOLDER_RE = re.compile(r"example|xxxxxx|your[_-]|dummy|placeholder|changeme|redacted|sample|<[^>]*>|\$\{|\*{4}", re.I)
+
+
+def shannon(s: str) -> float:
+    if not s:
+        return 0.0
+    n = len(s)
+    return -sum(c / n * math.log2(c / n) for c in Counter(s).values())
+
+
+def looks_placeholder(v: str) -> bool:
+    return bool(PLACEHOLDER_RE.search(v)) or len(set(v)) < 6
+
+
+# (type, regex with the secret in group 1, minimum entropy of the secret, confidence)
+SECRET_RULES = (
+    ("github-token", re.compile(r"(?<![A-Za-z0-9_])(gh[pousr]_[A-Za-z0-9]{36,255})(?![A-Za-z0-9])"), 3.5, "high"),
+    ("github-fine-grained-token", re.compile(r"(?<![A-Za-z0-9_])(github_pat_[A-Za-z0-9_]{40,255})(?![A-Za-z0-9_])"), 3.5, "high"),
+    ("aws-access-key-id", re.compile(r"(?<![A-Z0-9])((?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16})(?![A-Z0-9])"), 2.5, "high"),
+    ("aws-secret-access-key", re.compile(r"(?i)aws_?secret_?(?:access_?)?key[\"']?\s*[:=]\s*[\"']?([A-Za-z0-9/+=]{40})(?![A-Za-z0-9/+=])"), 4.0, "high"),
+    ("slack-token", re.compile(r"(?<![A-Za-z0-9])(xox[abposr]-[A-Za-z0-9-]{10,72})"), 3.0, "high"),
+    ("slack-webhook", re.compile(r"(https://hooks\.slack\.com/services/T[A-Za-z0-9]{6,}/B[A-Za-z0-9]{6,}/[A-Za-z0-9]{20,})"), 3.0, "high"),
+    ("stripe-live-key", re.compile(r"(?<![A-Za-z0-9_])((?:sk|rk)_live_[A-Za-z0-9]{20,99})"), 3.5, "high"),
+    ("npm-token", re.compile(r"(?<![A-Za-z0-9_])(npm_[A-Za-z0-9]{36})(?![A-Za-z0-9])"), 3.5, "high"),
+    ("pypi-token", re.compile(r"(?<![A-Za-z0-9_])(pypi-AgE[A-Za-z0-9_-]{50,})"), 3.5, "high"),
+    ("google-api-key", re.compile(r"(?<![A-Za-z0-9_-])(AIza[0-9A-Za-z_-]{35})(?![A-Za-z0-9_-])"), 3.5, "high"),
+    ("sendgrid-key", re.compile(r"(?<![A-Za-z0-9_])(SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43})(?![A-Za-z0-9_-])"), 3.5, "high"),
+    ("dockerhub-token", re.compile(r"(?<![A-Za-z0-9_])(dckr_pat_[A-Za-z0-9_-]{27,})"), 3.5, "high"),
+    ("url-credentials", re.compile(r"https?://[^/\s:@'\"]+:([^/\s@'\"]{8,})@"), 3.0, "medium"),
+    ("generic-secret", re.compile(
+        r"(?i)\b[A-Za-z0-9_.-]{0,40}(?:secret|token|passw(?:or)?d|api[_-]?key|apikey|private[_-]?key|auth[_-]?key|credential)[A-Za-z0-9_.-]{0,40}"
+        r"[\"']?\s*[:=]\s*[\"']?([A-Za-z0-9/+_=.-]{24,128})(?![A-Za-z0-9/+_=.-])"), 4.0, "medium"),
+)
+PRIVATE_KEY_RE = re.compile(r"-----BEGIN ((?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?)-----")
+B64_BODY_RE = re.compile(r"^[A-Za-z0-9+/=]{16,}$")
+HEX_ONLY_RE = re.compile(r"^[0-9a-fA-F]{32,}$")
+
+
+@dataclass
+class SecretHit:
+    type: str
+    digest: str         # full SHA-256 of the value (the value itself is never kept)
+    last4: str | None   # None for private keys
+    confidence: str
+
+    @property
+    def fingerprint(self) -> str:
+        return f"sha256:{self.digest[:8]}" + (f"...{self.last4}" if self.last4 else "")
+
+
+def _hit(kind: str, value: str, conf: str, tail: bool = True) -> SecretHit:
+    return SecretHit(kind, hashlib.sha256(value.encode("utf-8", "replace")).hexdigest(),
+                     value[-4:] if tail else None, conf)
+
+
+def find_secrets(line: str, following: list[str] | None = None) -> list[SecretHit]:
+    """Secrets in one added line, as redacted hits. 'following' = the next added lines (multi-line private keys)."""
+    line = line[:4000]
+    hits: list[SecretHit] = []
+    taken: list[tuple[int, int]] = []
+    for kind, rx, min_entropy, conf in SECRET_RULES:
+        for m in rx.finditer(line):
+            v = m.group(1)
+            s, e = m.span(1)
+            if any(s < b and a < e for a, b in taken):
+                continue
+            if looks_placeholder(v):
+                continue
+            body = v.split("_", 1)[1] if kind.startswith("github") and "_" in v else v
+            if shannon(body) < min_entropy:
+                continue
+            if kind == "generic-secret":
+                if (HEX_ONLY_RE.match(v) or v.startswith(("$", "/")) or not re.search(r"\d", v)
+                        or not re.search(r"[A-Za-z]", v) or v.lower().startswith(("secrets.", "env.", "vars."))
+                        or "uses:" in line):
+                    continue
+            taken.append((s, e))
+            hits.append(_hit(kind, v, conf))
+    pk = PRIVATE_KEY_RE.search(line)
+    if pk:
+        inline = re.split(r"-----END", line[pk.end():], maxsplit=1)[0]
+        inline = re.sub(r"(\\n|\\r|\s|\")+", "\n", inline).strip()
+        body_lines = [x for x in inline.split("\n") if x]
+        if not body_lines or not all(B64_BODY_RE.match(x) for x in body_lines):
+            body_lines = []
+            for nxt in (following or [])[:120]:
+                t = nxt.strip().strip("\"'")
+                if t.startswith("-----END"):
+                    break
+                if B64_BODY_RE.match(t):
+                    body_lines.append(t)
+                elif body_lines or "${{" in t or t.startswith(("echo", "cat", "printf")):
+                    break
+        joined = "".join(body_lines)
+        if len(joined) >= 40 and not looks_placeholder(joined) and shannon(joined) >= 3.8:
+            hits.append(_hit("private-key", pk.group(1) + ":" + joined, "high", tail=False))
+    return hits
+
+
+def _log_stream(root: str, args: list[str]):
+    """Yield the lines (bytes) of a git log run; never raises on bad output."""
+    try:
+        p = subprocess.Popen(["git", "-c", "core.quotepath=off", "-C", root, *args], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, env=_git_env())
+    except OSError:
+        return
+    try:
+        for ln in p.stdout:
+            yield ln.rstrip(b"\n")
+    finally:
+        p.stdout.close()
+        p.wait()
+
+
+def _log_limits(since: str | None, max_commits: int | None) -> list[str]:
+    a = []
+    if since:
+        a.append("--since=" + since)
+    if max_commits:
+        a.append(f"-n{int(max_commits)}")
+    return a
+
+
+def _record_secrets(found: dict, added: list, path: str, sha: str, date: str) -> None:
+    """Scan the added lines of one file in one commit; remember the first commit of every distinct secret."""
+    for i, ln in enumerate(added):
+        for h in find_secrets(ln, added[i + 1:i + 121]):
+            key = (h.type, h.digest)
+            if key in found:
+                found[key]["commits"].add(sha)
+            else:
+                found[key] = {"hit": h, "file": path, "commit": sha, "date": date, "commits": {sha}}
+
+
+def history_secrets(root: str, since: str | None, max_commits: int | None, all_refs: bool):
+    """Walk past commits (oldest first). -> ({(type, digest): first occurrence}, commits examined)."""
+    args = ["log", "--no-merges", "-p", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--reverse", "-M",
+            "--format=%x1e%H%x1f%cI"] + _log_limits(since, max_commits) + (["--all"] if all_refs else []) + ["--", WORKFLOWS_DIR]
+    found: dict[tuple, dict] = {}
+    n = 0
+    cur: tuple[str, str] | None = None
+    path: str | None = None
+    in_header = True
+    added: list[str] = []
+
+    def flush():
+        if cur and path and added:
+            _record_secrets(found, added, path, cur[0], cur[1])
+
+    for raw in _log_stream(root, args):
+        line = raw.decode("utf-8", "replace")
+        if line.startswith("\x1e"):
+            flush()
+            added = []
+            sha, _, date = line[1:].partition("\x1f")
+            cur, path, in_header = (sha, date), None, True
+            n += 1
+            continue
+        if line.startswith("diff --git "):
+            flush()
+            added, path, in_header = [], None, True
+            continue
+        if in_header:
+            if line.startswith("+++ "):
+                p = line[4:].split("\t")[0]
+                path = p[2:] if p.startswith("b/") else None
+            elif line.startswith("@@"):
+                in_header = False
+            continue
+        if line.startswith("+") and path:
+            added.append(line[1:])
+    flush()
+    return found, n
+
+
+def head_secret_digests(root: str) -> set:
+    rc, out = run_git(root, "ls-tree", "-r", "-z", "HEAD", "--", WORKFLOWS_DIR)
+    oids = []
+    for rec in out.split(b"\0"):
+        meta, _, _p = rec.partition(b"\t")
+        f = meta.decode("utf-8", "replace").split()
+        if len(f) == 3 and f[1] == "blob":
+            oids.append(f[2])
+    digests = set()
+    for c in git_cat_blobs(root, oids):
+        lines = _text(c).splitlines()
+        for i, ln in enumerate(lines):
+            for h in find_secrets(ln, lines[i + 1:i + 121]):
+                digests.add((h.type, h.digest))
+    return digests
+
+
+def _timeline_windows(versions: list, last_path: str, wanted: tuple) -> list:
+    """versions = [(label, date, text|None)] oldest first -> windows in which a finding signature was present."""
+    windows: list = []
+    open_w: dict = {}
+    for label, date, text in versions:
+        sigs: dict = {}
+        if text:
+            for f in findings_for(text, last_path, wanted, None, None):
+                sigs.setdefault((f.check, f.code, f.job, _norm_msg(f.message)), f.message)
+        for sg in list(open_w):
+            if sg not in sigs:
+                w = open_w.pop(sg)
+                w["closed"] = {"commit": label, "date": date, "deleted": text is None}
+                windows.append(w)
+        for sg, msg in sigs.items():
+            if sg not in open_w:
+                open_w[sg] = {"file": last_path, "check": sg[0], "code": sg[1], "job": sg[2], "message": msg,
+                              "opened": {"commit": None if label == "before-range" else label, "date": date,
+                                         "before_range": label == "before-range"}, "closed": None}
+    return windows + list(open_w.values())
+
+
+def history_windows(root: str, checks, since: str | None, max_commits: int | None):
+    """Periods in which a pwn-request / injection pattern existed in a workflow on HEAD's first-parent history.
+
+    -> (windows, commits examined). A window's 'closed' is None while the pattern is still present at HEAD."""
+    wanted = tuple(c for c in ("pwn-request", "injection") if c in checks)
+    if not wanted:
+        return [], 0
+    args = ["log", "--first-parent", "-m", "--reverse", "--name-status", "-M", "--no-color",
+            "--format=%x1e%H%x1f%cI"] + _log_limits(since, max_commits) + ["--", WORKFLOWS_DIR]
+    events: list[tuple] = []  # (sha, date, status, path, old_path)
+    commit = None
+    n = 0
+    for raw in _log_stream(root, args):
+        line = raw.decode("utf-8", "replace")
+        if line.startswith("\x1e"):
+            sha, _, date = line[1:].partition("\x1f")
+            commit = (sha, date)
+            n += 1
+            continue
+        parts = line.split("\t")
+        if commit and len(parts) >= 2 and parts[0][:1] in "AMDRCT":
+            st = parts[0][:1]
+            if st in "RC" and len(parts) >= 3:
+                events.append((commit[0], commit[1], st, parts[2], parts[1]))
+            else:
+                events.append((commit[0], commit[1], st, parts[1], None))
+    lineage: dict[str, str] = {}  # renames continue a file's timeline
+    timelines: dict[str, list] = {}
+    for sha, date, st, path, old in events:
+        key = lineage.get(old, old) if old and st == "R" else lineage.get(path, path)
+        lineage[path] = key
+        timelines.setdefault(key, []).append((sha, date, st, path, old))
+    windows = []
+    for key, tl in timelines.items():
+        last_path = tl[-1][3]
+        if not last_path.endswith((".yml", ".yaml")):
+            continue
+        # version 0 = the file just before the first examined commit (the range may start mid-history)
+        first_sha, _, first_st, first_path, first_old = tl[0]
+        specs: list[str | None] = [None if first_st == "A" else f"{first_sha}^:{first_old or first_path}"]
+        specs += [None if st == "D" else f"{sha}:{p}" for sha, _, st, p, _ in tl]
+        got = iter(git_cat_blobs(root, [s for s in specs if s]))
+        texts = [_text(next(got)) if s else None for s in specs]
+        versions = [("before-range", None, texts[0])] + [(sha, date, t) for (sha, date, _, _, _), t in zip(tl, texts[1:])]
+        windows += _timeline_windows(versions, last_path, wanted)
+    return windows, n
+
+
+def _short(sha: str | None) -> str:
+    return (sha or "")[:7]
+
+
+def _days(a: str | None, b: str | None) -> int | None:
+    if not a or not b:
+        return None
+    try:
+        end = datetime.fromisoformat(b.replace("Z", "+00:00"))
+        return max(0, (end - datetime.fromisoformat(a.replace("Z", "+00:00"))).days)
+    except (TypeError, ValueError):
+        return None
+
+
+def history_scan(root: str, checks, *, since: str | None = None, max_commits: int | None = None,
+                 all_refs: bool = False):
+    """Report-only history findings. -> (findings, notices, summary)."""
+    notices: list[str] = []
+    cap = max_commits or (None if since else DEFAULT_MAX_COMMITS)
+    if is_shallow(root):
+        notices.append("this is a shallow clone, so the history is incomplete: use fetch-depth: 0 on "
+                       "actions/checkout (or git fetch --unshallow)")
+    found, n_commits = history_secrets(root, since, cap, all_refs)
+    present = head_secret_digests(root) if found else set()
+    windows, n_win = history_windows(root, checks, since, cap)
+    findings = history_findings(found, present, windows)
+    if cap and (n_commits >= cap or n_win >= cap):
+        notices.append(f"history scan: stopped at {cap} commits that touched {WORKFLOWS_DIR}; older commits were not "
+                       "examined (use --since or a larger --max-commits)")
+    return findings, notices, {"commits": n_commits, "secrets": sum(1 for f in findings if f.check == "history-secret"),
+                               "windows": len(windows)}
+
+
+def history_findings(found: dict, present: set, windows: list) -> list:
+    """Redacted, report-only findings for the secrets and pattern windows a history scan collected."""
+    findings: list[Finding] = []
+    for (kind, digest), d in sorted(found.items(), key=lambda kv: (kv[1]["date"], kv[0])):
+        h: SecretHit = d["hit"]
+        still = (kind, digest) in present
+        extra = len(d["commits"]) - 1
+        msg = (f"a {kind} (fingerprint {h.fingerprint}) was committed to {d['file']} in {_short(d['commit'])} "
+               f"on {d['date']}" + (f" and appears in {extra} later commit(s)" if extra else "")
+               + ("; it is still in the current tree" if still
+                  else "; it has since been removed from the tree but is still in the git history")
+               + ". Treat it as exposed: revoke/rotate it. Deleting it from the file does not remove it from history")
+        f = Finding(d["file"], 0, "history-secret", kind, msg, None, False)
+        f.history = True
+        f.info = {"secret_type": kind, "fingerprint": h.fingerprint, "confidence": h.confidence, "commit": d["commit"],
+                  "date": d["date"], "later_commits": extra, "still_in_tree": still, "rotate": True}
+        findings.append(f)
+    for w in sorted(windows, key=lambda w: ((w["opened"]["date"] or ""), w["file"])):
+        o, c = w["opened"], w["closed"]
+        start = "before the scanned range" if o["before_range"] else f"{_short(o['commit'])} ({o['date']})"
+        if c is None:
+            span = f"since {start}; still present at HEAD (also reported by the normal check)"
+        else:
+            end = f"{_short(c['commit'])} ({c['date']})" + ("; the workflow was deleted" if c["deleted"] else "")
+            d = _days(o["date"], c["date"])
+            span = f"from {start} until it was removed in {end}" + (f" ({d} day(s))" if d is not None else "")
+        f = Finding(w["file"], 0, "history-pattern", w["code"], f"a {w['check']} pattern existed {span}: {w['message']}",
+                    w["job"], False)
+        f.history = True
+        f.info = {"pattern": w["check"], "opened_commit": o["commit"], "opened_date": o["date"],
+                  "opened_before_range": o["before_range"], "closed_commit": c["commit"] if c else None,
+                  "closed_date": c["date"] if c else None, "status": "open" if c is None else "closed"}
+        findings.append(f)
+    return findings
+
+# --------------------------------------------------------------------------- history via the API
+#
+# For repos that are not cloned (multi-repo mode): the same two history questions, answered from the
+# commit list, each commit's patch and the file contents at that commit. Read-only GET requests, and
+# bounded: DEFAULT_API_MAX_COMMITS commits per repo unless --max-commits says otherwise.
+
+DEFAULT_API_MAX_COMMITS = 30
+
+
+def _iso_since(since: str | None) -> str | None:
+    if not since:
+        return None
+    try:
+        d = datetime.fromisoformat(since.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=timezone.utc)
+    return d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def history_scan_api(api, slug: str, checks, *, since: str | None = None, max_commits: int | None = None,
+                     present_files: dict | None = None):
+    """History findings for OWNER/REPO read through the GitHub API (report only). -> (findings, notices, summary)."""
+    import base64
+    notices: list[str] = []
+    cap = max_commits or DEFAULT_API_MAX_COMMITS
+    q = f"repos/{slug}/commits?path={WORKFLOWS_DIR}&per_page={min(cap, 100)}"
+    iso = _iso_since(since)
+    if since and not iso:
+        notices.append(f"{slug}: --since '{since}' is not an ISO date (YYYY-MM-DD); it was ignored for the API history scan")
+    if iso:
+        q += "&since=" + iso
+    st, listing = api(q)
+    if st != 200 or not isinstance(listing, list):
+        notices.append(f"{slug}: could not list the commits that touched {WORKFLOWS_DIR} (HTTP {st})")
+        return [], notices, {"commits": 0, "secrets": 0, "windows": 0}
+    if len(listing) >= cap:
+        notices.append(f"{slug}: history scan stopped at {cap} commits that touched {WORKFLOWS_DIR} (use --since or --max-commits)")
+    commits = [c for c in reversed(listing[:cap]) if isinstance(c, dict) and c.get("sha")]
+    wanted = tuple(c for c in ("pwn-request", "injection") if c in checks)
+    found: dict = {}
+    events: list = []
+    parent_of: dict = {}
+    for c in commits:
+        st, d = api(f"repos/{slug}/commits/{c['sha']}")
+        if st != 200 or not isinstance(d, dict):
+            notices.append(f"{slug}: could not read commit {c['sha'][:7]} (HTTP {st})")
+            continue
+        date = ((d.get("commit") or {}).get("committer") or {}).get("date") or ""
+        parents = d.get("parents") or []
+        parent_of[c["sha"]] = parents[0].get("sha") if parents else None
+        for fl in d.get("files") or []:
+            name = str(fl.get("filename", ""))
+            if not name.startswith(WORKFLOWS_DIR + "/"):
+                continue
+            if len(parents) <= 1 and fl.get("patch"):
+                added = [ln[1:] for ln in str(fl["patch"]).splitlines() if ln.startswith("+") and not ln.startswith("+++")]
+                _record_secrets(found, added, name, c["sha"], date)
+            if name.endswith((".yml", ".yaml")) and name.count("/") == 2:
+                status = {"added": "A", "removed": "D", "renamed": "R", "copied": "C"}.get(fl.get("status"), "M")
+                events.append((c["sha"], date, status, name, fl.get("previous_filename")))
+    cache: dict = {}
+
+    def content(ref: str, path: str):
+        if (ref, path) not in cache:
+            from urllib.parse import quote
+            st, blob = api(f"repos/{slug}/contents/{quote(path)}?ref={ref}")
+            ok = st == 200 and isinstance(blob, dict) and blob.get("encoding") == "base64"
+            cache[(ref, path)] = base64.b64decode(blob.get("content", "")).decode("utf-8", "replace") if ok else None
+        return cache[(ref, path)]
+
+    windows: list = []
+    if wanted:
+        lineage: dict = {}
+        timelines: dict = {}
+        for sha, date, st, path, old in events:
+            key = lineage.get(old, old) if old and st == "R" else lineage.get(path, path)
+            lineage[path] = key
+            timelines.setdefault(key, []).append((sha, date, st, path, old))
+        for tl in timelines.values():
+            first_sha, _, first_st, first_path, first_old = tl[0]
+            before = None
+            if first_st != "A" and parent_of.get(first_sha):
+                before = content(parent_of[first_sha], first_old or first_path)
+            versions = [("before-range", None, before)]
+            for sha, date, st, p, _o in tl:
+                versions.append((sha, date, None if st == "D" else content(sha, p)))
+            windows += _timeline_windows(versions, tl[-1][3], wanted)
+    present: set = set()
+    if found:
+        for text in (present_files or {}).values():
+            lines = text.splitlines()
+            for i, ln in enumerate(lines):
+                for h in find_secrets(ln, lines[i + 1:i + 121]):
+                    present.add((h.type, h.digest))
+    findings = history_findings(found, present, windows)
+    return findings, notices, {"commits": len(commits), "secrets": sum(1 for f in findings if f.check == "history-secret"),
+                               "windows": len(windows)}
+
+
+# --------------------------------------------------------------------------- multi-repo scan
+#
+# --org OWNER / --repos-file FILE: list the repos through the GitHub API and read each one's workflows
+# without cloning anything. Report only: nothing is written to, forked from or opened against any repo.
+#   * archived (and disabled) repos are skipped: they cannot take a fix
+#   * forks are skipped unless --include-forks
+#   * repos with no push for --min-pushed-days (default 365) are "inactive": skipped unless
+#     --include-inactive, and then every finding carries an "[inactive repo ...]" marker
+# It combines with --branches (each repo's other branches) and --history (each repo's recent history).
+
+DEFAULT_MIN_PUSHED_DAYS = 365
+DEFAULT_MAX_REPOS = 100
+
+
+@dataclass
+class RepoInfo:
+    slug: str
+    default_branch: str | None
+    archived: bool = False
+    fork: bool = False
+    disabled: bool = False
+    pushed_at: str | None = None
+    size: int | None = None
+
+    def pushed_ts(self) -> float | None:
+        try:
+            return datetime.strptime(self.pushed_at or "", "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            return None
+
+
+def repo_info(d) -> RepoInfo | None:
+    if not isinstance(d, dict) or not SLUG_RE.match(str(d.get("full_name", ""))):
+        return None
+    return RepoInfo(d["full_name"], d.get("default_branch"), bool(d.get("archived")), bool(d.get("fork")),
+                    bool(d.get("disabled")), d.get("pushed_at"), d.get("size"))
+
+
+class ApiClient:
+    """Wraps an API callable: counts requests and notices when GitHub refuses (rate limit / no access)."""
+
+    def __init__(self, api):
+        self.api, self.calls, self.refused = api, 0, 0
+
+    def __call__(self, path: str):
+        self.calls += 1
+        st, data = self.api(path)
+        if st in (403, 429):
+            self.refused += 1
+        return st, data
+
+
+def parse_repos_file(text: str) -> tuple[list[str], list[str]]:
+    """One repo per line: OWNER/REPO or a github.com URL; '#' starts a comment. -> (slugs, bad lines)."""
+    slugs, bad = [], []
+    for raw in text.splitlines():
+        ln = raw.split("#", 1)[0].strip()
+        if not ln:
+            continue
+        m = re.match(r"^(?:https?://github\.com/|git@github\.com:)?([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$", ln)
+        if m:
+            slugs.append(f"{m.group(1)}/{m.group(2)}")
+        else:
+            bad.append(ln)
+    return list(dict.fromkeys(slugs)), bad
+
+
+def list_owner_repos(api, owner: str, notices: list[str], limit: int = 500) -> list[RepoInfo]:
+    """An organization's repos, or (when it is a user) the user's repos. Newest push first."""
+    for base in (f"orgs/{owner}/repos", f"users/{owner}/repos"):
+        out: list[RepoInfo] = []
+        not_found = False
+        for page in range(1, 1 + (limit + 99) // 100):
+            st, data = api(f"{base}?per_page=100&sort=pushed&page={page}")
+            if st == 404 and page == 1:
+                not_found = True
+                break
+            if st != 200 or not isinstance(data, list):
+                notices.append(f"{owner}: could not list repositories through the GitHub API (HTTP {st})"
+                               + (" - rate limit or no access; set GH_TOKEN" if st in (403, 429) else ""))
+                return out
+            out += [i for i in (repo_info(d) for d in data) if i]
+            if len(data) < 100:
+                break
+        if not not_found:
+            return out
+    notices.append(f"{owner}: no organization or user with that name was found")
+    return []
+
+
+def _tag_repo(f: Finding, info: RepoInfo, inactive: bool) -> Finding:
+    f.repo = info.slug
+    extra = {"repo": info.slug, "repo_inactive": inactive, "repo_pushed_at": info.pushed_at}
+    f.info = dict(f.info or {}, **extra)
+    if inactive:
+        f.message += f" [inactive repo: last push {(info.pushed_at or 'unknown')[:10]}]"
+    return f
+
+
+def multi_repo_scan(owners: list[str], slugs: list[str], checks, sel: BranchSelector | None, *,
+                    include_inactive: bool = False, min_pushed_days: int = DEFAULT_MIN_PUSHED_DAYS,
+                    include_forks: bool = False, max_repos: int = DEFAULT_MAX_REPOS,
+                    max_branches: int = DEFAULT_MAX_BRANCHES, history: bool = False, since: str | None = None,
+                    max_commits: int | None = None, api=None, now: float | None = None):
+    """Scan many repos through the API. -> (findings, notices, notes, summary)."""
+    notices: list[str] = []
+    notes: list[str] = []
+    now = now if now is not None else time.time()
+    client = ApiClient(api if api is not None else github_api)
+    infos: dict[str, RepoInfo] = {}
+    for o in owners:
+        for i in list_owner_repos(client, o, notices):
+            infos.setdefault(i.slug, i)
+    for s in slugs:
+        if s in infos:
+            continue
+        st, d = client(f"repos/{s}")
+        i = repo_info(d) if st == 200 else None
+        if i:
+            infos[s] = i
+        else:
+            notices.append(f"{s}: could not read this repository (HTTP {st})")
+    skipped = {"archived": [], "fork": [], "inactive": [], "empty": []}
+    todo: list[tuple[RepoInfo, bool]] = []
+    for i in sorted(infos.values(), key=lambda i: (-(i.pushed_ts() or 0), i.slug)):
+        if i.archived or i.disabled:
+            skipped["archived"].append(i.slug)
+            continue
+        if i.fork and not include_forks:
+            skipped["fork"].append(i.slug)
+            continue
+        if i.size == 0 or not i.default_branch:
+            skipped["empty"].append(i.slug)
+            continue
+        ts = i.pushed_ts()
+        inactive = ts is None or (now - ts) > min_pushed_days * 86400
+        if inactive and not include_inactive:
+            skipped["inactive"].append(i.slug)
+            continue
+        todo.append((i, inactive))
+    if len(todo) > max_repos:
+        notices.append(f"{len(todo)} repositories qualify; scanning the {max_repos} most recently pushed (raise --max-repos)")
+        todo = todo[:max_repos]
+
+    findings: list[Finding] = []
+    scanned = 0
+    for info, inactive in todo:
+        if client.refused:
+            notices.append("the GitHub API refused a request (HTTP 403/429: rate limit or no access); stopped early. "
+                           "Set GH_TOKEN (or use gh auth login) for a higher limit, or lower --max-repos")
+            break
+        src = WorkflowSource(None, info.slug, client, notices)
+        got = src.read(BranchRef(info.default_branch, None, None, None, None, "api"))
+        files = got[1] if got else {}
+        scanned += 1
+        for base in analyse_workflows(files, checks):
+            f = Finding(base.file, base.line, base.check, base.code, base.message, base.job, False)
+            findings.append(_tag_repo(f, info, inactive))
+        if sel is not None:
+            bf, bn, _bs = branch_scan(None, sel, checks, default_branch=info.default_branch, repo=info.slug,
+                                      api=client, max_branches=max_branches, now=now)
+            notices += [f"{info.slug}: {n}" for n in bn]
+            findings += [_tag_repo(f, info, inactive) for f in bf]
+        if history:
+            hf, hn, _hs = history_scan_api(client, info.slug, checks, since=since, max_commits=max_commits,
+                                           present_files=files)
+            notices += hn
+            findings += [_tag_repo(f, info, inactive) for f in hf]
+    parts = [f"scanned {scanned} of {len(infos)} repositories ({sum(1 for _, ia in todo[:scanned] if ia)} inactive)"]
+    for k, label in (("archived", "archived/disabled"), ("fork", "forks"), ("inactive", f"no push in {min_pushed_days} days"),
+                     ("empty", "empty")):
+        if skipped[k]:
+            parts.append(f"skipped {len(skipped[k])} {label} (" + ", ".join(skipped[k][:5]) + (", ..." if len(skipped[k]) > 5 else "") + ")")
+    notes.append("multi-repo scan: " + "; ".join(parts) + f"; {client.calls} API request(s)")
+    summary = {"listed": len(infos), "scanned": scanned, "skipped": {k: len(v) for k, v in skipped.items()},
+               "requests": client.calls}
+    return findings, notices, notes, summary
+
+
 # --------------------------------------------------------------------------- driver
 
 
@@ -1499,31 +2641,113 @@ def parse_checks(value: str) -> tuple[str, ...]:
     return tuple(c for c in ALL_CHECKS if c in items)
 
 
+def _git_roots(paths: list[str]) -> dict:
+    """{repo toplevel: only_path or None} for the repos the given paths live in."""
+    roots: dict = {}
+    for p in paths:
+        top = git_toplevel(p)
+        if not top:
+            continue
+        only = os.path.relpath(os.path.abspath(p), top).replace(os.sep, "/") if os.path.isfile(p) else None
+        roots[top] = None if (top in roots and roots[top] is None) or only is None else only
+    return roots
+
+
+def _annotation(x: Finding, warn_only: bool) -> str:
+    if x.history:
+        msg, level = f"{x.location()}: {x.message}", "warning"  # report-only: never an error
+    elif x.branch or x.repo:
+        msg, level = f"{x.location()}: {x.message}", "warning" if warn_only else "error"
+    else:
+        msg, level = x.message, "warning" if warn_only else "error"
+    msg = msg.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    if x.history or x.branch or x.repo:  # not a file of this checkout: no file/line
+        return f"::{level} title=workflow-autofix {x.check}::{msg}"
+    return f"::{level} file={x.file},line={x.line},title=workflow-autofix {x.check}::{msg}"
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="workflow-autofix",
         description="Find and fix unpinned actions, script injection and persisted checkout credentials, "
-                    "and report pwn requests and floating-ref code in GitHub Actions workflows. Edits local files only (fix mode); never pushes or opens PRs.")
+                    "and report pwn requests and floating-ref code in GitHub Actions workflows. Optionally also scan other "
+                    "branches (--branches), past commits (--history) and whole orgs (--org). Edits local files only "
+                    "(fix mode); never pushes or opens PRs.")
     ap.add_argument("mode", choices=["check", "diff", "fix"],
                     help="check: report (exit 1 on findings, offline); diff: print the safe fixes; fix: write them locally")
-    ap.add_argument("paths", nargs="*", default=["."], help="repo root(s), workflows dir(s) or workflow file(s)")
+    ap.add_argument("paths", nargs="*", default=None, help="repo root(s), workflows dir(s) or workflow file(s) (default: .)")
     ap.add_argument("--checks", type=parse_checks, default=ALL_CHECKS,
                     help="comma list of: pin, injection, credentials, pwn-request, floating-ref (default: all)")
     ap.add_argument("--json", action="store_true", help="machine-readable findings")
     ap.add_argument("--github", action="store_true", help="emit GitHub annotations (automatic when GITHUB_ACTIONS=true)")
     ap.add_argument("--warn-only", action="store_true", help="check mode: annotate as warnings and exit 0")
-    ap.add_argument("--offline", action="store_true", help="diff/fix: don't resolve tags; pin findings are reported only")
+    ap.add_argument("--offline", action="store_true", help="diff/fix: don't resolve tags; branch scan: don't use the GitHub API")
     ap.add_argument("--sha-map", metavar="FILE",
                     help="JSON {\"owner/repo@tag\": \"<sha>\"} used before the GitHub API (air-gapped use and tests)")
+    g = ap.add_argument_group("branch scan", "also scan .github/workflows on other branches (read-only; report each finding with its branch)")
+    g.add_argument("--branches", action="store_true",
+                   help="scan non-default branches that can still run workflows (default selector: release)")
+    g.add_argument("--branch-glob", metavar="SELECTOR", action="append",
+                   help="which branches (implies --branches): comma list of release, protected, recent[:DAYS], all, "
+                        "or globs such as 'release/*,v*.x,hotfix/*'; '!glob' excludes. Default: release")
+    g.add_argument("--max-branches", type=int, default=DEFAULT_MAX_BRANCHES, metavar="N",
+                   help=f"scan at most N matching branches, newest first (default {DEFAULT_MAX_BRANCHES})")
+    g.add_argument("--default-branch", metavar="NAME", help="the default branch (auto-detected otherwise)")
+    g.add_argument("--repo", metavar="OWNER/REPO", help="GitHub repo to ask when other branches are not in the checkout (default: origin / GITHUB_REPOSITORY)")
+    h = ap.add_argument_group("history scan", "walk past commits that touched .github/workflows (report only: no fix, never fails the check unless --fail-on-history)")
+    h.add_argument("--history", action="store_true", help="report secrets that were ever committed and past pwn-request / injection windows")
+    h.add_argument("--since", metavar="DATE", help="only commits since DATE (anything git accepts, e.g. 2025-01-01)")
+    h.add_argument("--max-commits", type=int, metavar="N", help=f"examine at most N commits that touched the workflows (default {DEFAULT_MAX_COMMITS}, or {DEFAULT_API_MAX_COMMITS} per repo with --org)")
+    h.add_argument("--history-all-refs", action="store_true", help="walk every ref (all branches and tags), not just HEAD, for secrets")
+    h.add_argument("--fail-on-history", action="store_true", help="exit 1 on history findings too")
+    m = ap.add_argument_group("multi-repo scan", "scan many repos through the GitHub API without cloning (report only)")
+    m.add_argument("--org", metavar="OWNER", action="append", help="scan every repo of this organization or user (repeatable)")
+    m.add_argument("--repos-file", metavar="FILE", action="append", help="scan the repos listed in FILE (OWNER/REPO or URL per line)")
+    m.add_argument("--include-inactive", action="store_true", help="also scan repos with no push for --min-pushed-days (marked as inactive)")
+    m.add_argument("--min-pushed-days", type=int, metavar="N", help=f"a repo is inactive after N days without a push (default {DEFAULT_MIN_PUSHED_DAYS})")
+    m.add_argument("--include-forks", action="store_true", help="also scan forks")
+    m.add_argument("--max-repos", type=int, default=DEFAULT_MAX_REPOS, metavar="N", help=f"scan at most N repos, most recently pushed first (default {DEFAULT_MAX_REPOS})")
     ap.add_argument("--version", action="version", version=f"workflow-autofix {__version__}")
     args = ap.parse_args(argv)
 
+    sel = None
+    if args.branches or args.branch_glob:
+        try:
+            sel = parse_branch_selector(",".join(args.branch_glob or ["release"]))
+        except ValueError as e:
+            ap.error(str(e))
+    if not args.history and (args.since or args.max_commits is not None or args.history_all_refs or args.fail_on_history):
+        ap.error("--since, --max-commits, --history-all-refs and --fail-on-history need --history")
+    if args.max_commits is not None and args.max_commits < 1:
+        ap.error("--max-commits must be at least 1")
+    if args.max_branches < 1 or args.max_repos < 1 or (args.min_pushed_days is not None and args.min_pushed_days < 1):
+        ap.error("--max-branches, --max-repos and --min-pushed-days must be at least 1")
+    multi = bool(args.org or args.repos_file)
+    if not multi and (args.include_inactive or args.include_forks or args.min_pushed_days is not None):
+        ap.error("--include-inactive, --include-forks and --min-pushed-days need --org or --repos-file")
+    if multi and args.mode != "check":
+        ap.error("--org / --repos-file only report; use the check mode")
+    if multi and args.offline:
+        ap.error("--org / --repos-file need the GitHub API; remove --offline")
+    repo_slugs: list[str] = []
+    for rf in args.repos_file or []:
+        try:
+            with open(rf, encoding="utf-8") as fh:
+                slugs, bad = parse_repos_file(fh.read())
+        except OSError as e:
+            ap.error(f"cannot read --repos-file {rf}: {e.strerror}")
+        if bad:
+            ap.error(f"{rf}: not a repository (use OWNER/REPO or a github.com URL): {bad[0]}")
+        repo_slugs += slugs
+
     annotate = args.github or os.environ.get("GITHUB_ACTIONS") == "true"
+    scan_local = not multi or bool(args.paths)
     files: list[str] = []
-    for p in args.paths or ["."]:
-        files.extend(workflow_files(p))
+    if scan_local:
+        for p in args.paths or ["."]:
+            files.extend(workflow_files(p))
     files = list(dict.fromkeys(files))
-    if not files:
+    if not files and not (sel or args.history or multi):
         if args.json:
             print("[]")
         else:
@@ -1539,7 +2763,7 @@ def main(argv: list[str] | None = None) -> int:
         resolver = Resolver(sha_map, offline=args.offline)
 
     siblings = None
-    if "pwn-request" in args.checks:
+    if "pwn-request" in args.checks and files:
         # let a workflow_run check see which triggers the workflow it follows has
         texts: dict[str, str] = {}
         for d in {os.path.dirname(f) or "." for f in files}:
@@ -1571,31 +2795,84 @@ def main(argv: list[str] | None = None) -> int:
                     with open(f, "w", encoding="utf-8") as fh:
                         fh.write(new)
 
+    # ---- look-further-back scans (all read-only; their findings are never rewritten)
+    notices: list[str] = []
+    notes: list[str] = []
+    if scan_local and (sel or args.history):
+        roots = _git_roots(args.paths or ["."])
+        if args.history and not roots:
+            print("workflow-autofix: --history needs a git repository", file=sys.stderr)
+            return 2
+        if sel:
+            for top, only in (list(roots.items()) or [(None, None)]):
+                fs, ns, sm = branch_scan(top, sel, args.checks, default_branch=args.default_branch, repo=args.repo,
+                                         offline=args.offline, max_branches=args.max_branches, only_path=only)
+                notices += ns
+                if not sm["available"]:
+                    for n in notices:
+                        print(f"workflow-autofix: {n}", file=sys.stderr)
+                    return 2
+                all_findings += fs
+                notes.append(f"branch scan: {len(sm['scanned'])} branch(es) scanned"
+                             + (f" ({', '.join(sm['scanned'][:8])}{', ...' if len(sm['scanned']) > 8 else ''})" if sm["scanned"] else "")
+                             + (f"; default branch {sm['default']}" if sm["default"] else "")
+                             + (f"; {sm['stale']} finding(s) fixed on the default branch but still live here" if sm["stale"] else ""))
+        if args.history:
+            for top in roots:
+                fs, ns, sm = history_scan(top, args.checks, since=args.since, max_commits=args.max_commits,
+                                          all_refs=args.history_all_refs)
+                notices += ns
+                all_findings += fs
+                notes.append(f"history scan: {sm['commits']} commit(s) examined; {sm['secrets']} secret(s) found "
+                             f"(redacted), {sm['windows']} pattern window(s)")
+    if multi:
+        fs, ns, nt, _sm = multi_repo_scan(
+            args.org or [], repo_slugs, args.checks, sel,
+            include_inactive=args.include_inactive,
+            min_pushed_days=args.min_pushed_days or DEFAULT_MIN_PUSHED_DAYS, include_forks=args.include_forks,
+            max_repos=args.max_repos, max_branches=args.max_branches, history=args.history, since=args.since,
+            max_commits=args.max_commits)
+        all_findings += fs
+        notices += ns
+        notes += nt
+    for n in notices:
+        print(f"workflow-autofix: note: {n}", file=sys.stderr)
+        if annotate and not args.json:
+            print(f"::notice title=workflow-autofix::{n}")
+
+    blocking = [x for x in all_findings if not x.history]
+    hist = [x for x in all_findings if x.history]
+    failing = bool(blocking) or (args.fail_on_history and bool(hist))
+
     if args.json:
         print(json.dumps([x.as_dict() for x in all_findings], indent=2))
         if args.mode == "check":
-            return 1 if all_findings and not args.warn_only else 0
+            return 1 if failing and not args.warn_only else 0
         return 0
 
     out = sys.stdout if args.mode != "diff" else sys.stderr
     if args.mode == "check":
         for x in all_findings:
-            loc = f"{x.file}:{x.line}" + (f" (job {x.job})" if x.job else "")
-            print(f"{loc}: [{x.check}/{x.code}] {x.message}")
+            print(f"{x.location()}: [{x.check}/{x.code}] {x.message}")
             if annotate:
-                level = "warning" if args.warn_only else "error"
-                msg = x.message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-                print(f"::{level} file={x.file},line={x.line},title=workflow-autofix {x.check}::{msg}")
-        if not all_findings:
+                print(_annotation(x, args.warn_only))
+        for n in notes:
+            print(f"workflow-autofix: {n}")
+        if not blocking:
             print(f"workflow-autofix: {len(files)} workflow file(s) checked ({', '.join(args.checks)}): no findings.")
         else:
-            print(f"workflow-autofix: {len(all_findings)} finding(s) in {len(files)} workflow file(s). "
+            print(f"workflow-autofix: {len(blocking)} finding(s) in {len(files)} workflow file(s). "
                   "Run `workflow-autofix diff` to see the fixes it can make.")
-        return 1 if all_findings and not args.warn_only else 0
+        if hist:
+            print(f"workflow-autofix: {len(hist)} history finding(s) (report only; they do not fail the check"
+                  + (")" if not args.fail_on_history else "... except with --fail-on-history)"))
+        return 1 if failing and not args.warn_only else 0
 
     manual = [x for x in all_findings if x.fixable is False]
     for x in manual:
-        print(f"workflow-autofix: not fixed {x.file}:{x.line}: [{x.check}] {x.message}", file=out)
+        print(f"workflow-autofix: not fixed {x.location()}: [{x.check}] {x.message}", file=out)
+    for n in notes:
+        print(f"workflow-autofix: {n}", file=out)
     fixed = sum(1 for x in all_findings if x.fixable)
     if args.mode == "diff":
         print(f"workflow-autofix: {fixed} fix(es) proposed, {len(manual)} finding(s) left for manual review.", file=sys.stderr)

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "workflow-autofix"
-version = "0.1.0"
-description = "Find and fix unpinned actions, script injection and persisted checkout credentials, and flag pwn requests, in GitHub Actions workflows. Standard library only."
+version = "0.3.0"
+description = "Find and fix unpinned actions, script injection and persisted checkout credentials, and flag pwn requests, floating refs, other branches, history and whole orgs, in GitHub Actions workflows. Standard library only."
 readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "Joshua Almeida" }]

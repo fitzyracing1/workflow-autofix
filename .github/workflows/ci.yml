@@ -216,3 +216,32 @@ jobs:
             echo "::error::expected the fix hook to report modified files"; exit 1
           fi
           grep -q "persist-credentials: false" .github/workflows/build.yml
+
+  action-further-back:
+    name: Action with the history and branch scans (report only)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: History scan never fails the step by default
+        id: history
+        uses: ./
+        with:
+          scan-history: true
+      - name: Branch scan reports without failing
+        id: branches
+        uses: ./
+        with:
+          scan-branches: release,all
+          fail-on: never
+      - name: Assert the outputs exist
+        env:
+          HISTORY: ${{ steps.history.outputs.history-findings }}
+          RESULT: ${{ steps.history.outputs.result }}
+          BRANCH_FINDINGS: ${{ steps.branches.outputs.findings }}
+        run: |
+          echo "history-findings=$HISTORY result=$RESULT branch-findings=$BRANCH_FINDINGS"
+          test -n "$HISTORY"
+          test -n "$BRANCH_FINDINGS"
