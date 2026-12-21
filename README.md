@@ -221,6 +221,7 @@ A tag like `@v4` can be moved to different code at any time. Pinning to the full
 - Resolves the tag through the GitHub API (annotated tags are followed to their commit) and keeps the tag as a trailing comment, so Dependabot and Renovate keep updating it.
 - Covers step actions, sub-path actions (`github/codeql-action/init@v3`) and reusable workflows (`owner/repo/.github/workflows/x.yml@v1`).
 - Skips local actions (`./...`), `docker://` images and refs that are already SHAs.
+- **Honours `.github/workflows/actions.lock`** (the workflow lockfile written by [`gh actions-lock`](https://gh.io/actions-lockfile)): GitHub Actions resolves the `uses:` references of a covered workflow through the lockfile and runs the exact commit SHAs it records, so a tag the lockfile validly pins is treated as pinned — not flagged, and never rewritten by `diff`/`fix`. Anything the lockfile does not cover keeps the finding: a workflow missing from it, a reference missing from that workflow's entry, or a lock entry without a valid 40-hex commit. A malformed or unknown-version lockfile is ignored with a note, and every finding is reported as if it were absent. The branch and multi-repo scans read each branch's own lockfile the same way.
 - **Reported, not rewritten:** branch refs (`@main`, `@master`, a `v3` branch), unknown refs, or when the API can't be reached. Pinning a branch would freeze code that's meant to move, so it's your call.
 
 ### `injection`: untrusted input pasted into a `run:` script
