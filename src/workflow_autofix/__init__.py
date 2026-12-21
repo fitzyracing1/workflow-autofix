@@ -5,6 +5,10 @@ Checks (select with --checks, default all):
   pin          actions referenced by a tag or branch instead of a full commit SHA.
                Fix: `uses: owner/repo@v4` -> `uses: owner/repo@<sha> # v4`, only when the
                tag resolves through the GitHub API (gh, then unauthenticated HTTPS).
+               A `.github/workflows/actions.lock` (`gh actions-lock`) is honoured: a reference
+               the lockfile pins to a commit SHA for its workflow is treated as pinned, so it
+               is neither flagged nor rewritten. Anything the lockfile does not cover keeps
+               the finding, and a malformed or unknown lockfile is ignored (with a note).
   injection    untrusted `${{ github.event.* }}` / `github.head_ref` expressions pasted
                into a `run:` script. Fix: move each into a step-level `env:` variable and
                reference it as a correctly quoted "${VAR}": unquoted -> "${VAR}", inside
@@ -417,7 +421,140 @@ class Resolver:
         return sha, "GitHub API"
 
 
-def check_pin(wf: Workflow, path: str, resolver: Resolver | None):
+# ---- .github/workflows/actions.lock (`gh actions-lock`)
+#
+# When the lockfile is present, GitHub Actions resolves every `uses:` of a covered workflow
+# through it and runs the exact commit SHA it records, so a version-tagged reference that the
+# lockfile validly pins is as pinned as an inline SHA: it is not flagged and never rewritten.
+# Anything the lockfile does not cover (a workflow missing from it, a reference missing from
+# that workflow's entry, an entry without a valid 40-hex commit) keeps the usual pin finding.
+
+LOCKFILE_NAME = "actions.lock"
+LOCK_VERSION_RE = re.compile(r"^v0\.0\.\d+$")
+LOCK_COMMIT_RE = re.compile(r"^(?:sha1-)?([0-9a-fA-F]{40})$")
+LOCK_KEY_RE = re.compile(r"^(\s*)('[^']*'|\"[^\"]*\"|[^\s#-][^:]*):\s*(.*)$")
+LOCK_ITEM_RE = re.compile(r"^(\s*)-\s+(.+?)\s*$")
+
+
+def _lock_dep_key(raw: str) -> str | None:
+    """Normalise 'Owner/Repo[/sub/path]@ref' the way the lockfile keys its dependencies:
+    owner/repo lowercased, any subpath dropped, the ref kept as written."""
+    raw = unquote(raw)
+    if "@" not in raw:
+        return None
+    path, _, ref = raw.rpartition("@")
+    parts = path.split("/")
+    if len(parts) < 2 or not parts[0] or not parts[1] or not ref:
+        return None
+    return f"{parts[0].lower()}/{parts[1].lower()}@{ref}"
+
+
+@dataclass
+class ActionsLock:
+    """A parsed `.github/workflows/actions.lock` (`gh actions-lock`, format v0.0.x)."""
+    version: str
+    workflows: dict[str, tuple[str, ...]] = field(default_factory=dict)  # workflow basename -> dep keys
+    deps: dict[str, str] = field(default_factory=dict)                   # dep key -> 40-hex commit SHA
+
+    def covers(self, workflow_path: str) -> bool:
+        return os.path.basename(workflow_path) in self.workflows
+
+    def pinned_sha(self, workflow_path: str, owner: str, repo: str, ref: str) -> str | None:
+        """The commit SHA `owner/repo[/sub]@ref` is locked to for this workflow, or None
+        (workflow not covered, reference not locked, or no valid SHA in the lock entry)."""
+        entries = self.workflows.get(os.path.basename(workflow_path))
+        if entries is None:
+            return None
+        key = f"{owner.lower()}/{repo.lower()}@{ref}"
+        if key not in entries:
+            return None
+        return self.deps.get(key)
+
+
+def parse_actions_lock(text: str) -> ActionsLock | None:
+    """Parse an actions.lock. None when it is not a lockfile this version understands
+    (missing or unknown `version`, unreadable structure): pin findings are then reported
+    as if the lockfile were absent, which is the safe direction."""
+    version: str | None = None
+    workflows: dict[str, tuple[str, ...]] = {}
+    deps: dict[str, str] = {}
+    section: str | None = None       # the top-level key the cursor is under
+    entry_indent: int | None = None  # the indent of that section's entry keys
+    entry_name: str | None = None    # the entry the cursor is under
+    wf_items: list[str] = []
+    dep_commit: str | None = None
+
+    def flush(sec: str | None) -> None:
+        nonlocal entry_name, wf_items, dep_commit
+        if entry_name is not None:
+            if sec == "workflows":
+                workflows[os.path.basename(entry_name)] = tuple(wf_items)
+            elif sec == "dependencies":
+                key, m = _lock_dep_key(entry_name), LOCK_COMMIT_RE.match(dep_commit or "")
+                if key and m:
+                    deps[key] = m.group(1).lower()
+        entry_name, wf_items, dep_commit = None, [], None
+
+    for raw in text.splitlines():
+        if is_blank_or_comment(raw):
+            continue
+        item = LOCK_ITEM_RE.match(raw.rstrip())
+        if item:  # list items under dependencies (transitive `uses:`) are not ours
+            if section == "workflows" and entry_name is not None and len(item.group(1)) > (entry_indent or 0):
+                key = _lock_dep_key(strip_comment(item.group(2)))
+                if key:
+                    wf_items.append(key)
+            continue
+        m = LOCK_KEY_RE.match(raw.rstrip())
+        if not m:
+            continue
+        indent, key, value = len(m.group(1)), unquote(m.group(2)), strip_comment(m.group(3))
+        if indent == 0:
+            flush(section)
+            section, entry_indent = None, None
+            if key == "version":
+                version = unquote(value)
+            elif key in ("workflows", "dependencies") and not value:
+                section = key
+            continue
+        if section is None:
+            continue
+        if entry_indent is None:
+            entry_indent = indent
+        if indent <= entry_indent:  # a new entry of the current section
+            flush(section)
+            entry_name = key
+            v = unquote(value)
+            if section == "workflows" and v.startswith("[") and v.endswith("]"):
+                for part in v[1:-1].split(","):  # inline list: usually the empty `[]`
+                    k = _lock_dep_key(part.strip())
+                    if k:
+                        wf_items.append(k)
+        elif section == "dependencies" and key == "commit":
+            dep_commit = unquote(value)
+    flush(section)
+    if version is None or not LOCK_VERSION_RE.match(version):
+        return None
+    return ActionsLock(version, workflows, deps)
+
+
+def load_actions_lock(path: str) -> tuple[ActionsLock | None, str | None]:
+    """(lock, problem) for the actions.lock at `path`; (None, None) when there is none."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except FileNotFoundError:
+        return None, None
+    except (OSError, UnicodeDecodeError):
+        return None, f"{rel(path)} could not be read; pin findings are reported as if it were absent"
+    lock = parse_actions_lock(text)
+    if lock is None:
+        return None, (f"{rel(path)} is not a `gh actions-lock` lockfile this version understands; "
+                      "pin findings are reported as if it were absent")
+    return lock, None
+
+
+def check_pin(wf: Workflow, path: str, resolver: Resolver | None, lock: ActionsLock | None = None):
     findings, edits = [], {}
     job_at = _job_lookup(wf)
     for i, ln in enumerate(wf.lines):
@@ -433,6 +570,8 @@ def check_pin(wf: Workflow, path: str, resolver: Resolver | None):
         owner, repo, version = parts
         if SHA_RE.match(version):
             continue
+        if lock is not None and lock.pinned_sha(path, owner, repo, version):
+            continue  # GitHub enforces the lockfile's commit SHA for this reference at runtime
         f = Finding(path, i + 1, "pin", "unpinned",
                     f"`{ref}` is pinned to a mutable ref; pin it to a full commit SHA", job_at(i))
         if resolver is not None:
@@ -1723,7 +1862,8 @@ class WorkflowSource:
             meta, _, path = rec.partition(b"\t")
             fields = meta.decode("utf-8", "replace").split()
             p = path.decode("utf-8", "replace")
-            if len(fields) == 3 and fields[1] == "blob" and p.endswith((".yml", ".yaml")) and p.count("/") == 2:
+            if len(fields) == 3 and fields[1] == "blob" and p.count("/") == 2 \
+                    and (p.endswith((".yml", ".yaml")) or os.path.basename(p) == LOCKFILE_NAME):
                 ents.append((p, fields[2]))
         blobs = git_cat_blobs(self.root, [oid for _, oid in ents])
         files = {p: _text(c) for (p, _), c in zip(ents, blobs) if c is not None}
@@ -1740,7 +1880,9 @@ class WorkflowSource:
             self.notices.append(f"could not list the workflows of branch '{b.name}' through the GitHub API (HTTP {st})")
             return None
         ents = sorted((e["path"], e.get("sha", "")) for e in listing
-                      if isinstance(e, dict) and e.get("type") == "file" and str(e.get("path", "")).endswith((".yml", ".yaml")))
+                      if isinstance(e, dict) and e.get("type") == "file"
+                      and (str(e.get("path", "")).endswith((".yml", ".yaml"))
+                           or os.path.basename(str(e.get("path", ""))) == LOCKFILE_NAME))
         tree = "api:" + ",".join(f"{p}={s}" for p, s in ents)
         if tree in self._trees:
             return tree, self._trees[tree]
@@ -1798,13 +1940,22 @@ def stale_note(default: str, branch: str, triggers: list[str], file_gone: bool) 
 
 
 def analyse_workflows(files: dict, checks, only_path: str | None = None) -> list[Finding]:
-    """Findings for a {path: text} set of workflow files (siblings give workflow_run its context)."""
-    sib = sibling_triggers(files)
+    """Findings for a {path: text} set of workflow files (siblings give workflow_run its context).
+
+    An actions.lock in the set judges the pin findings; it is never analysed as a workflow."""
+    lock = None
+    wfs = {}
+    for p, t in files.items():
+        if os.path.basename(p) == LOCKFILE_NAME:
+            lock = parse_actions_lock(t)
+        else:
+            wfs[p] = t
+    sib = sibling_triggers(wfs)
     out: list[Finding] = []
-    for p in sorted(files):
+    for p in sorted(wfs):
         if only_path and p != only_path:
             continue
-        out += findings_for(files[p], p, checks, None, sib)
+        out += findings_for(wfs[p], p, checks, None, sib, lock)
     return out
 
 
@@ -2558,8 +2709,10 @@ def _job_lookup(wf: Workflow):
     return f
 
 
-def analyze(text: str, path: str, checks=ALL_CHECKS, resolver: Resolver | None = None, siblings=None):
-    """Return (findings, fixed_text). `resolver=None` means: don't resolve pins (check mode)."""
+def analyze(text: str, path: str, checks=ALL_CHECKS, resolver: Resolver | None = None, siblings=None,
+            lock: ActionsLock | None = None):
+    """Return (findings, fixed_text). `resolver=None` means: don't resolve pins (check mode).
+    `lock` is the directory's actions.lock, when there is one: references it pins are not findings."""
     findings: list[Finding] = []
     new = text
     if "injection" in checks:
@@ -2574,7 +2727,7 @@ def analyze(text: str, path: str, checks=ALL_CHECKS, resolver: Resolver | None =
         new = _apply(wf.lines, {}, {}, inserts)
     if "pin" in checks:
         wf = parse(new)
-        fs, line_edits = check_pin(wf, path, resolver)
+        fs, line_edits = check_pin(wf, path, resolver, lock)
         findings += fs
         new = _apply(wf.lines, line_edits, {}, [])
     if "pwn-request" in checks:
@@ -2600,12 +2753,12 @@ def _apply(lines, line_repl: dict, span_edits: dict, inserts: list) -> str:
     return "".join(out)
 
 
-def findings_for(text: str, path: str, checks, resolver, siblings=None):
+def findings_for(text: str, path: str, checks, resolver, siblings=None, lock: ActionsLock | None = None):
     """Findings with line numbers from the original text (each check run on the original)."""
     out = []
     for c in ALL_CHECKS:
         if c in checks:
-            fs, _ = analyze(text, path, (c,), resolver, siblings)
+            fs, _ = analyze(text, path, (c,), resolver, siblings, lock)
             out += fs
     return out
 
@@ -2775,14 +2928,26 @@ def main(argv: list[str] | None = None) -> int:
                     except (OSError, UnicodeDecodeError):
                         pass
         siblings = sibling_triggers(texts)
+    notices: list[str] = []
+    locks: dict[str, ActionsLock | None] = {}
+
+    def lock_for(path: str) -> ActionsLock | None:
+        d = os.path.dirname(os.path.abspath(path))
+        if d not in locks:
+            locks[d], problem = load_actions_lock(os.path.join(d, LOCKFILE_NAME))
+            if problem:
+                notices.append(problem)
+        return locks[d]
+
     all_findings: list[Finding] = []
     changed: list[str] = []
     for f in files:
         with open(f, encoding="utf-8") as fh:
             text = fh.read()
-        all_findings += findings_for(text, rel(f), args.checks, resolver, siblings)
+        lock = lock_for(f)
+        all_findings += findings_for(text, rel(f), args.checks, resolver, siblings, lock)
         if args.mode in ("diff", "fix"):
-            _, new = analyze(text, rel(f), args.checks, resolver)
+            _, new = analyze(text, rel(f), args.checks, resolver, lock=lock)
             if new != text:
                 changed.append(f)
                 if args.mode == "diff":
@@ -2796,7 +2961,6 @@ def main(argv: list[str] | None = None) -> int:
                         fh.write(new)
 
     # ---- look-further-back scans (all read-only; their findings are never rewritten)
-    notices: list[str] = []
     notes: list[str] = []
     if scan_local and (sel or args.history):
         roots = _git_roots(args.paths or ["."])

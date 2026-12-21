@@ -143,6 +143,139 @@ class Pin(unittest.TestCase):
             self.assertIsNone(wa.split_action_ref(r))
 
 
+class Lockfile(unittest.TestCase):
+    """`.github/workflows/actions.lock` (gh actions-lock): lockfile-pinned refs are pinned."""
+
+    D = os.path.join(FX, "lockfile")
+    FLAGGED = {"octo-org/unlocked@v1", "octo-org/bad-sha@v1", "octo-org/missing-dep@v2"}
+
+    def lock(self):
+        lk = wa.parse_actions_lock(read(os.path.join(self.D, "actions.lock")))
+        self.assertIsNotNone(lk)
+        return lk
+
+    def refs(self, name, lock):
+        fs = wa.findings_for(read(os.path.join(self.D, name)), name, ("pin",), None, None, lock)
+        return {f.message.split("`")[1] for f in fs}
+
+    def test_parses_the_real_gh_actions_lock_format(self):
+        lk = self.lock()
+        self.assertEqual(lk.version, "v0.0.3")
+        self.assertEqual(set(lk.workflows), {"ci.yml", "empty.yml"})
+        self.assertEqual(lk.workflows["empty.yml"], ())  # inline `[]`
+        self.assertIn("octo-org/missing-dep@v2", lk.workflows["ci.yml"])  # listed, but no dependency entry
+        self.assertEqual(lk.deps["actions/checkout@v7.0.1"], "3d3c42e5aac5ba805825da76410c181273ba90b1")
+        # the `sha1-` prefix is stripped, SHA-keyed transitive entries parse too
+        self.assertEqual(lk.deps["actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f"],
+                         "bbbca2ddaa5d8feaa63e36b76fdaad77386f024f")
+        self.assertNotIn("octo-org/bad-sha@v1", lk.deps)  # invalid commit -> not a valid pin
+
+    def test_pinned_sha_lookup(self):
+        lk = self.lock()
+        self.assertTrue(lk.covers(".github/workflows/ci.yml") and lk.covers("ci.yml"))
+        self.assertFalse(lk.covers("uncovered.yml"))
+        # owner/repo casing is normalised; the subpath of a reusable action is dropped
+        self.assertEqual(lk.pinned_sha("ci.yml", "Swatinem", "rust-cache", "v2.9.3"),
+                         "d1527c8f67ef9af357290475d4af4b0fab8f12e0")
+        self.assertEqual(lk.pinned_sha("ci.yml", "github", "codeql-action", "v4.39.5"),
+                         "915412ff23e8b7659517e607487dbeae018f2934")
+        self.assertIsNone(lk.pinned_sha("uncovered.yml", "actions", "checkout", "v7.0.1"))  # workflow not covered
+        self.assertIsNone(lk.pinned_sha("ci.yml", "actions", "cache", "v6.1.0"))            # ref not locked here
+        self.assertIsNone(lk.pinned_sha("ci.yml", "octo-org", "bad-sha", "v1"))             # invalid lock entry
+        self.assertIsNone(lk.pinned_sha("ci.yml", "octo-org", "missing-dep", "v2"))         # no dependency entry
+        self.assertIsNone(lk.pinned_sha("ci.yml", "actions", "checkout", "v6.0.0"))         # other ref of a locked action
+
+    def test_lockfile_pinned_refs_are_not_findings(self):
+        lk = self.lock()
+        self.assertEqual(self.refs("ci.yml", lk), self.FLAGGED)
+        self.assertEqual(self.refs("uncovered.yml", lk), {"actions/checkout@v7.0.1"})
+        # without the lockfile every tag is flagged
+        self.assertIn("actions/checkout@v7.0.1", self.refs("ci.yml", None))
+
+    def test_malformed_empty_and_unknown_lockfiles_change_nothing(self):
+        for text in ("", "random text\n", "version: 'v9.9.9'\nworkflows:\n", "workflows:\n    'ci.yml': []\n",
+                     "version: []\n", "\x00\x01"):
+            with self.subTest(text=text[:20]):
+                self.assertIsNone(wa.parse_actions_lock(text))
+        lk = wa.parse_actions_lock("version: 'v0.0.3'\n")  # valid but empty: covers nothing
+        self.assertEqual((lk.workflows, lk.deps), ({}, {}))
+        self.assertEqual(self.refs("ci.yml", lk), self.refs("ci.yml", None))
+
+    def test_diff_and_fix_leave_locked_tags_untouched(self):
+        lk = self.lock()
+        text = read(os.path.join(self.D, "ci.yml"))
+        res = wa.Resolver({"octo-org/unlocked@v1": "1" * 40, "actions/checkout@v7.0.1": "2" * 40,
+                           "Swatinem/rust-cache@v2.9.3": "3" * 40, "github/codeql-action@v4.39.5": "4" * 40},
+                          offline=True)
+        fs, new = wa.analyze(text, "ci.yml", ("pin",), res, lock=lk)
+        self.assertIn("uses: actions/checkout@v7.0.1\n", new)                  # locked: untouched
+        self.assertIn("uses: Swatinem/rust-cache@v2.9.3\n", new)
+        self.assertIn("uses: github/codeql-action/upload-sarif@v4.39.5\n", new)
+        self.assertIn(f"uses: octo-org/unlocked@{'1' * 40} # v1\n", new)       # not locked: rewritten
+        self.assertEqual({f.message.split("`")[1] for f in fs}, self.FLAGGED)
+        self.assertEqual(wa.analyze(new, "ci.yml", ("pin",), res, lock=lk)[1], new)  # idempotent
+
+    def test_cli_check_json_diff_and_note_on_malformed(self):
+        cli = lambda *a, **kw: subprocess.run(  # noqa: E731
+            [sys.executable, os.path.join(ROOT, "src", "workflow_autofix", "__init__.py"), *a],
+            capture_output=True, text=True, **kw)
+        r = cli("check", self.D, "--json")
+        self.assertEqual(r.returncode, 1)
+        flagged = {d["message"].split("`")[1] for d in json.loads(r.stdout)}
+        self.assertEqual(flagged, self.FLAGGED | {"actions/checkout@v7.0.1"})  # uncovered.yml is still flagged
+        with tempfile.TemporaryDirectory() as t:
+            w = os.path.join(t, ".github", "workflows")
+            shutil.copytree(self.D, w)
+            m = os.path.join(t, "map.json")
+            with open(m, "w") as fh:
+                json.dump({"octo-org/unlocked@v1": "1" * 40, "octo-org/bad-sha@v1": "2" * 40,
+                           "octo-org/missing-dep@v2": "3" * 40, "actions/checkout@v7.0.1": "4" * 40}, fh)
+            r = cli("diff", t, "--offline", "--sha-map", m)
+            for locked in ("-      - uses: actions/checkout@v7.0.1\n        with",  # uncovered.yml's is rewritten
+                           "-      - uses: Swatinem/rust-cache@v2.9.3",
+                           "-        uses: github/codeql-action/upload-sarif@v4.39.5"):
+                self.assertNotIn(locked, r.stdout)
+            self.assertEqual(cli("fix", t, "--offline", "--sha-map", m).returncode, 0)
+            self.assertIn("uses: actions/checkout@v7.0.1\n", read(os.path.join(w, "ci.yml")))
+            self.assertIn(f"uses: octo-org/unlocked@{'1' * 40} # v1\n", read(os.path.join(w, "ci.yml")))
+            self.assertIn(f"uses: actions/checkout@{'4' * 40} # v7.0.1\n", read(os.path.join(w, "uncovered.yml")))
+            # a lockfile-pinned repo is clean; breaking the lockfile brings the findings back, with a note
+            with open(os.path.join(w, "ci.yml"), "w") as fh:
+                fh.write(read(os.path.join(self.D, "ci.yml")).replace("octo-org/unlocked@v1", "octo-org/unlocked@" + "1" * 40)
+                         .replace("octo-org/bad-sha@v1", "octo-org/bad-sha@" + "2" * 40)
+                         .replace("octo-org/missing-dep@v2", "octo-org/missing-dep@" + "3" * 40))
+            os.remove(os.path.join(w, "uncovered.yml"))
+            r = cli("check", t)
+            self.assertEqual(r.returncode, 0, r.stdout)
+            self.assertIn("no findings", r.stdout)
+            with open(os.path.join(w, "actions.lock"), "w") as fh:
+                fh.write("not a lockfile\n")
+            r = cli("check", t)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("is not a `gh actions-lock` lockfile this version understands", r.stderr)
+
+    def test_action_respects_the_lockfile(self):
+        with tempfile.TemporaryDirectory() as t:
+            shutil.copytree(self.D, os.path.join(t, "w"))
+            for f in ("ci.yml", "uncovered.yml"):
+                os.remove(os.path.join(t, "w", f))
+            with open(os.path.join(t, "w", "locked.yml"), "w") as fh:
+                fh.write(read(os.path.join(self.D, "uncovered.yml")))
+            with open(os.path.join(t, "w", "actions.lock"), "a") as fh:
+                fh.write("    '.github/workflows/locked.yml':\n        - 'actions/checkout@v7.0.1'\n")
+            # appended under `dependencies:`: move the workflow entry into place instead
+            lines = read(os.path.join(t, "w", "actions.lock")).splitlines(keepends=True)
+            entry, rest = lines[-2:], lines[:-2]
+            at = rest.index("dependencies:\n")
+            with open(os.path.join(t, "w", "actions.lock"), "w") as fh:
+                fh.writelines(rest[:at] + entry + rest[at:])
+            env = dict(os.environ, WA_MODE="check", WA_PATH=os.path.join(t, "w"), WA_FAIL_ON="findings")
+            env.pop("GITHUB_STEP_SUMMARY", None)
+            env.pop("GITHUB_OUTPUT", None)
+            r = subprocess.run(["bash", os.path.join(ROOT, "action-run.sh")], capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
 class Injection(unittest.TestCase):
     def wf(self, run, extra=""):
         return ("on: issues\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n"

@@ -1,0 +1,23 @@
+name: CI
+on: push
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: octo-org/unlocked@v1
+      - uses: octo-org/bad-sha@v1
+      - uses: octo-org/missing-dep@v2
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - run: echo done
+  sarif:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: github/codeql-action/upload-sarif@v4.39.5

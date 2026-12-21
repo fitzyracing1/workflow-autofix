@@ -5,7 +5,7 @@
   description: Fail on unpinned actions, script injection, persisted checkout credentials, pwn-request checkouts or floating-ref code (branch checkouts run with secrets) in GitHub Actions workflows.
   entry: workflow-autofix check
   language: python
-  files: ^\.github/workflows/.*\.ya?ml$
+  files: ^\.github/workflows/(.*\.ya?ml|actions\.lock)$
   pass_filenames: false
 
 - id: workflow-autofix-fix
@@ -13,5 +13,5 @@
   description: Opt-in. Apply the safe fixes to your local workflow files. Never commits, pushes or opens PRs.
   entry: workflow-autofix fix
   language: python
-  files: ^\.github/workflows/.*\.ya?ml$
+  files: ^\.github/workflows/(.*\.ya?ml|actions\.lock)$
   pass_filenames: false
